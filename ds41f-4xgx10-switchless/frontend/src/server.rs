@@ -473,8 +473,8 @@ fn num_i64(v: &Value) -> Option<i64> {
 /// prompt as before: low 50, high and xhigh 75, max 100 (the publisher's tiers), and medium the
 /// default effort. `none`, `minimal` and `ultra` are the new names.
 const EFFORT_LEVELS: &[(&str, Option<i64>)] = &[
-    ("none", Some(0)), ("minimal", Some(1)), ("low", Some(50)), ("medium", None),
-    ("high", Some(75)), ("xhigh", Some(75)), ("ultra", Some(95)), ("max", Some(100)),
+    ("none", Some(0)), ("minimal", Some(1)), ("low", Some(50)), ("medium", Some(62)),
+    ("high", Some(75)), ("xhigh", Some(88)), ("ultra", Some(95)), ("max", Some(100)),
 ];
 
 fn invalid_effort(v: &Value) -> String {
@@ -1965,9 +1965,9 @@ pub(crate) mod tests {
     fn efforts_keep_their_earlier_values() {
         for (v, want) in [
             (json!("low"), 50),
-            (json!("medium"), 75),
+            (json!("medium"), 62),
             (json!("high"), 75),
-            (json!("xhigh"), 75),
+            (json!("xhigh"), 88),
             (json!("max"), 100),
             (json!("HIGH"), 75),
             (json!(" Max "), 100),
@@ -1983,8 +1983,7 @@ pub(crate) mod tests {
         ] {
             assert_eq!(effort_budget(Some(&v), 75).unwrap(), want, "{v}");
         }
-        // medium is the server's default effort (--effort), as before
-        assert_eq!(effort_budget(Some(&json!("medium")), 60).unwrap(), 60);
+        assert_eq!(effort_budget(Some(&json!("medium")), 100).unwrap(), 62);
         assert_eq!(effort_budget(None, 60).unwrap(), 60);
         // the new names
         assert_eq!(effort_budget(Some(&json!("none")), 75).unwrap(), 0);
@@ -1993,7 +1992,7 @@ pub(crate) mod tests {
         // through a request, at the top level and through the aliases, in the prompt the model sees
         for encoding in [Encoding::V41, Encoding::V41_1017] {
             let cfg = ServerConfig { encoding, ..cfg() };
-            for (v, want) in [(json!("low"), 50), (json!("medium"), 75), (json!("xhigh"), 75), (json!(40), 40), (json!("40"), 40), (json!(0.3), 30)] {
+            for (v, want) in [(json!("low"), 50), (json!("medium"), 62), (json!("xhigh"), 88), (json!(40), 40), (json!("40"), 40), (json!(0.3), 30)] {
                 for field in ["top", "template", "reasoning"] {
                     let mut r = request();
                     match field {
@@ -2147,7 +2146,9 @@ pub(crate) mod tests {
             match v {
                 Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
                     "low" => 50,
-                    "high" | "xhigh" => 75,
+                    "medium" => 62,
+                    "high" => 75,
+                    "xhigh" => 88,
                     "max" => 100,
                     t => t.parse::<f64>().ok().map_or(default, |f| effort_budget(Some(&json!(f)), default)),
                 },
