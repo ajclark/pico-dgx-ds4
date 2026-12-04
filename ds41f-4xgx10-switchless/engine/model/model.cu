@@ -1186,7 +1186,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
       mc.tile_rows = wide_moe_bm;
       dsk::moe_prefill(yq, ys, R, ridx, rwts, kExperts, w.moe, moe_pws, ymoe, st, mc);
       join(sb);
-      static const bool bf16rs = !getenv("DSGB10_WIDE_BF16RS") || atoi(getenv("DSGB10_WIDE_BF16RS")) != 0;
+      static const bool bf16rs = getenv("DSGB10_WIDE_BF16RS") && atoi(getenv("DSGB10_WIDE_BF16RS")) != 0;
       const int scols = kDim / wide_pipe;
       for (int c = 0; c < wide_pipe; ++c) {
         mc.phases = 8 | 16;
@@ -1239,7 +1239,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
   const bool ffn_bulk = (wide_ar() && R >= ar_bulk_min(0)) || ((size_t)R * kDim * 4 + (size_t)R * ops::kMixStride * 4 > ch.cap);
   if (ffn_bulk) {  // fused bulk all-reduce + hc_post_pre (DSGB10_WIDE_BF16RS=1: bf16-wire RS like prefill)
     if (wide_ar2()) {
-      static const bool bf16rs = !getenv("DSGB10_WIDE_BF16RS") || atoi(getenv("DSGB10_WIDE_BF16RS")) != 0;
+      static const bool bf16rs = getenv("DSGB10_WIDE_BF16RS") && atoi(getenv("DSGB10_WIDE_BF16RS")) != 0;
       ops::allreduce_bulk_hc(ch, ymoe, true, bf16rs, R, mid, f_post, f_comb, next_pm, x, yraw, dumps ? sub : nullptr, st);
     } else {
       comm::allreduce_bulk_f32(ch, ymoe, ymoe, (size_t)R * kDim, st);
