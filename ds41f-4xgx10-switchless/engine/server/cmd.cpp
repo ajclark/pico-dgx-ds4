@@ -214,7 +214,11 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     const char* v = getenv("DSGB10_RELAX_THRESH");
     return v ? (float)atof(v) : -1.f;
   }();
-  const bool rgate = relax_thresh >= 0.f && !(c.sp.temperature > 0.f);
+  static const float relax_maxt = [] {
+    const char* v = getenv("DSGB10_RELAX_MAXT");
+    return v && atof(v) > 0. ? (float)atof(v) : 0.f;
+  }();
+  const bool rgate = relax_thresh >= 0.f && (!(c.sp.temperature > 0.f) || (relax_maxt > 0.f && c.sp.temperature <= relax_maxt));
   // stack4: DSGB10_CF_ALPHA=A scales the one-session gate's threshold (the confidence MLP's calibration differs from the
   // shipped head's; a threshold only decides which drafts are verified, never a token)
   static const float cf_alpha = getenv("DSGB10_CF_ALPHA") ? (float)atof(getenv("DSGB10_CF_ALPHA")) : 1.f;
@@ -319,7 +323,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       ++e.sampled, ++u;
       toks.push_back(t);
       if (cs) cs->feed(t);
-      if (o.ctl) stop = true, e.why = kEndCancel;
+      if (ctl_any(o)) stop = true, e.why = kEndCancel;
       for (int k = 0; !stop && k < c.n_stop; ++k)
         if (t == c.stop[k]) stop = true, e.why = kEndStop;
       if (!stop && e.sampled >= c.max_new) stop = true, e.why = kEndLength;
@@ -514,14 +518,14 @@ DecodeEnd decode_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSampl
     if (on) on(i, o, 0);
     e.sampled = i + 1;
     if (!c.ahead && i + 1 <= c.max_new && may_run(i + 1)) {  // diagnostics: launch only now
-      bool stop = o.ctl != 0 || i + 1 >= c.max_new;
+      bool stop = ctl_any(o) || i + 1 >= c.max_new;
       for (int k = 0; k < c.n_stop; ++k) stop |= t == c.stop[k];
       if (!stop) launch(c.pos0 + i + 1, &t), ++launched;
     }
     if (c.ahead && i + 1 < launched) m.engram_late(c.pos0 + i + 1, 1, &t);  // step i + 1 feeds t
     g_t_late.push_back(now_s());
     bool stop = false;
-    if (o.ctl) stop = true, e.why = kEndCancel;
+    if (ctl_any(o)) stop = true, e.why = kEndCancel;
     for (int k = 0; !stop && k < c.n_stop; ++k)
       if (t == c.stop[k]) stop = true, e.why = kEndStop;
     if (!stop && i + 1 >= c.max_new) stop = true, e.why = kEndLength;
@@ -633,10 +637,10 @@ std::vector<BatchEnd> batch_loop(model::Model& m, const Cmd& c, const std::vecto
       const int32_t t = o.row[r].token;
       if (on) on(k, o, r);
       ++x.sampled;
-      if (o.ctl & (1u << e[k].slot)) stop(k, kEndCancel);
+      if (ctl_slot(o, e[k].slot)) stop(k, kEndCancel);
       else if (std::find(e[k].stop, e[k].stop + e[k].n_stop, t) != e[k].stop + e[k].n_stop) stop(k, kEndStop);
       else if (x.sampled >= e[k].max_new) stop(k, kEndLength);
-      else if (o.ctl & kCtlPause) stop(k, kEndPause);           // one that ends here ends, not pauses
+      else if (ctl_pause(o)) stop(k, kEndPause);                // one that ends here ends, not pauses
       else if (launched[k] <= x.sampled) stop(k, kEndContext);  // no room for its next step
     }
     if ((c.flags & kBatchSolo) && n > 1) {  // one session left decoding: it pauses, for the drafts
@@ -687,6 +691,7 @@ std::vector<float> batch_tf_loop(model::Model& m, const Cmd& c, const std::vecto
   for (;;) {
     model::Batch b;
     int ent[model::kMaxRows] = {};  // row r's entry
+    bool any_last = false, any_near_end = false;
     for (int k = 0; k < n; ++k) {
       const int rows = std::min(G, e[k].max_new - fed[k]);
       if (rows <= 0) continue;
@@ -702,9 +707,13 @@ std::vector<float> batch_tf_loop(model::Model& m, const Cmd& c, const std::vecto
         ent[r] = k;
       }
       fed[k] += rows;
+      if (fed[k] == e[k].max_new) any_last = true;
+      if (e[k].max_new - fed[k] < 128) any_near_end = true;
     }
     if (!b.R) break;
-    b.flags = c.flags;
+    uint32_t fl = (c.flags & model::kFlagNoHead) ? (any_last ? (c.flags & ~model::kFlagNoHead) : c.flags) : c.flags;
+    if ((fl & model::kFlagSpecAccept) && !any_near_end) fl &= ~model::kFlagSpecAccept;
+    b.flags = fl;
     b.sink = sink;
     wd.started = now_s();
     const model::SampleOut& o = m.wait(m.launch_batch(b));
@@ -714,6 +723,34 @@ std::vector<float> batch_tf_loop(model::Model& m, const Cmd& c, const std::vecto
       for (int r = 0; r < b.R; ++r) on(ent[r], o, r);
   }
   return ms;
+}
+
+void batch_prefill_packed(model::Model& m, const Cmd& c, const std::vector<BatchEntry>& e,
+                          const std::vector<std::vector<int32_t>>& tokens, Watchdog& wd, const OnBatch& on) {
+  const int n = (int)e.size();
+  std::vector<int> slots(n), lens(n), pos0(n);
+  std::vector<model::Sampling> sps(n);
+  std::vector<int32_t> flat;
+  size_t total = 0;
+  for (int k = 0; k < n; ++k) total += tokens[k].size();
+  flat.reserve(total);
+  bool any_warm = false;
+  for (int k = 0; k < n; ++k) {
+    slots[k] = e[k].slot;
+    lens[k] = (int)tokens[k].size();
+    pos0[k] = e[k].pos0;
+    if (e[k].pos0 > 0) any_warm = true;
+    sps[k] = e[k].sp;
+    flat.insert(flat.end(), tokens[k].begin(), tokens[k].end());
+  }
+  wd.started = now_s();
+  const model::SampleOut& o =
+      m.wait(m.prefill_batch(n, slots.data(), lens.data(), flat.data(), sps.data(),
+                             (c.flags & model::kFlagSpecAccept) != 0, any_warm ? pos0.data() : nullptr,
+                             (c.flags & model::kFlagPrefillCed) != 0));
+  wd.started = 0;
+  if (on)
+    for (int k = 0; k < n; ++k) on(k, o, k);
 }
 
 // B3 (cmd.h): spec_loop's accounting per entry, over batch spec steps
@@ -857,13 +894,30 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     b.cfg.max_drafts = std::max(0, std::min(kD, c.spec_drafts));
     b.cfg.gate = c.spec_gate;
     std::copy(c.spec_row_ms, c.spec_row_ms + kD + 1, b.cfg.step_ms);
+    static const bool relax_batch_on = getenv("DSGB10_RELAX_BATCH") && atoi(getenv("DSGB10_RELAX_BATCH")) > 0;
+    static const float relax_bthresh = [] {
+      const char* v = getenv("DSGB10_RELAX_BATCH_THRESH");
+      return v ? (float)atof(v) : -1.f;
+    }();
+    static const float relax_bmaxt = [] {
+      const char* v = getenv("DSGB10_RELAX_MAXT");
+      return v && atof(v) > 0. ? (float)atof(v) : 0.f;
+    }();
+    static const float wide_thresh = [] {
+      const char* v = getenv("DSGB10_WIDE_THRESH");
+      return v ? (float)atof(v) : -1.f;
+    }();
     for (int k = 0; k < n; ++k) {
       b.on[k] = s.on[k] = on_now(k) ? 1 : 0;
       b.slot[k] = e[k].slot, b.sp[k] = e[k].sp, b.cap[k] = cap, b.pos_end[k] = pos_end[k];
       b.token[k] = nx[k].tok[0], b.pos0[k] = nx[k].pos0;
       b.cfg.pos_end = std::max(b.cfg.pos_end, pos_end[k]);
       if (!b.on[k]) continue;
-      b.thresh[k] = rate[k].thresh(c);
+      const bool rb_ok = relax_batch_on && relax_bthresh >= 0.f &&
+                         (!(e[k].sp.temperature > 0.f) || (relax_bmaxt > 0.f && e[k].sp.temperature <= relax_bmaxt));
+      float th = rb_ok ? relax_bthresh : rate[k].thresh(c);
+      if (!rb_ok && S >= wide_s && wide_thresh >= 0.f) th = std::min(th, wide_thresh);
+      b.thresh[k] = th;
       end[k].gate(b.thresh[k]);
       bound = std::max(bound, ahead ? nx[k].pos0 + run_rows[k] + kD : nx[k].pos0 + nx[k].rows - 1);
       lim = std::min(lim, e[k].limit);
@@ -979,12 +1033,12 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
         ++d.sampled, ++u, ++stats.emitted;
         toks[k].push_back(t);
         if (src[k]) src[k]->feed(t);
-        if (solo ? o.ctl != 0 : (o.ctl & (1u << e[k].slot)) != 0) stop = true, d.why = kEndCancel;
+        if (solo ? ctl_any(o) : ctl_slot(o, e[k].slot)) stop = true, d.why = kEndCancel;
         for (int q2 = 0; !stop && q2 < e[k].n_stop; ++q2)
           if (t == e[k].stop[q2]) stop = true, d.why = kEndStop;
         if (!stop && d.sampled >= e[k].max_new) stop = true, d.why = kEndLength;
       }
-      if (!stop && (o.ctl & kCtlPause)) stop = true, d.why = kEndPause;
+      if (!stop && ctl_pause(o)) stop = true, d.why = kEndPause;
       if (!stop && nx[k].pos0 >= pos_end[k]) stop = true, d.why = kEndContext;
       // positions p0 .. F hold their final KV; the history now ends at H
       F[k] = p0 + er - 1, H[k] = p0 + u;
@@ -1086,6 +1140,11 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
       std::vector<std::vector<int32_t>> t;
       bcast_tf(ring, c, e, t, rank);
       batch_tf_loop(m, c, e, t, wd, nullptr);
+    } else if (c.op == kCmdBatchPrefill) {
+      std::vector<BatchEntry> e;
+      std::vector<std::vector<int32_t>> t;
+      bcast_tf(ring, c, e, t, rank);
+      batch_prefill_packed(m, c, e, t, wd, nullptr);
     } else if (c.op == kCmdTokens) {
       std::vector<int32_t> t(c.n);
       bcast_payload(ring, t.data(), t.size() * 4, rank);

@@ -324,6 +324,116 @@ __global__ void __launch_bounds__(256) markov_kernel(int j, const int* ids, cons
   }
 }
 
+// Wide single-read FP8 Markov kernel: 505 CTAs read mhead/mscale ONCE per chunk of <= kMarkovChunk entries
+// (41.5 KB static smem <= 48 KB; 1 launch for n<=72, 2 L2-hit passes for 73..96), skipping dead dl write.
+constexpr int kMarkovChunk = 64;
+__global__ void __launch_bounds__(256) markov_wide_kernel(int j, int q0, int m, const int* ids, const Cand* gcand,
+                                                          const uint16_t* membed, const uint8_t* mhead,
+                                                          const uint8_t* mscale, const float* logits,
+                                                          uint16_t* emb, Cand* cta, Cand* cand,
+                                                          unsigned* counter, int vbase, const int* ent,
+                                                          const NoiseSamp* nz, const int* start, CoupleTd ctd) {
+  __shared__ __align__(16) uint16_t s_emb[kMarkovChunk][kMarkov];
+  __shared__ Cand s_red[kMarkovChunk][8];
+  __shared__ bool last;
+  pdl_trigger();
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int g = blockIdx.x * 8 + warp;
+  uint4 w[4];
+#pragma unroll
+  for (int p = 0; p < 4; ++p)
+    w[p] = __ldg(reinterpret_cast<const uint4*>(mhead + (size_t)g * 2048 + p * 512 + lane * 16));
+  const uint2 ws = __ldg(reinterpret_cast<const uint2*>(mscale + (size_t)(g / 4) * 8));
+  pdl_wait();
+  const int total_u32 = m * (kMarkov / 2);
+  for (int idx = tid; idx < total_u32; idx += 256) {
+    const int lq = idx / (kMarkov / 2);
+    const int q = q0 + lq;
+    const int k2 = idx % (kMarkov / 2);
+    const int en = ent[q];
+    const int tok = j == 0 ? ids[8 * en] : gcand[(j - 1) * kCandStride + q].id;
+    const uint32_t v = reinterpret_cast<const uint32_t*>(membed + (size_t)tok * kMarkov)[k2];
+    reinterpret_cast<uint32_t*>(s_emb[lq])[k2] = v;
+    if (blockIdx.x == 0) reinterpret_cast<uint32_t*>(emb + (size_t)(q * g_ndb + j) * kMarkov)[k2] = v;
+  }
+  __syncthreads();
+  const int e0 = (lane & 3) * 8;
+  const int row = g * 8 + (lane >> 2);
+  const int id_base = vbase + row;
+  float scs[8];
+#pragma unroll
+  for (int kc = 0; kc < 8; ++kc)
+    scs[kc] = attn::ue8m0_to_f((uint8_t)((kc < 4 ? ws.x : ws.y) >> (8 * (kc & 3))));
+  for (int lq = 0; lq < m; ++lq) {
+    const int q = q0 + lq;
+    const int jr = q * g_ndb + j;
+    const uint16_t* eq = s_emb[lq];
+    float acc = 0.f;
+#pragma unroll
+    for (int kc = 0; kc < 8; ++kc) {
+      const float sc = scs[kc];
+      const uint32_t u[2] = {kc & 1 ? w[kc / 2].z : w[kc / 2].x, kc & 1 ? w[kc / 2].w : w[kc / 2].y};
+      const uint4 ev = *reinterpret_cast<const uint4*>(eq + kc * 32 + e0);
+      const uint32_t ew[4] = {ev.x, ev.y, ev.z, ev.w};
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const float eb = bf2f((uint16_t)((ew[i >> 1] >> (16 * (i & 1))) & 0xffffu));
+        acc = fmaf(__fmul_rn(attn::e4m3_to_f((uint8_t)(u[i / 4] >> (8 * (i % 4)))), sc), eb, acc);
+      }
+    }
+    acc += __shfl_xor_sync(0xffffffffu, acc, 1);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 2);
+    float v = __fadd_rn(logits[(size_t)jr * kVocabRank + row], acc);
+    int id = id_base;
+    if (nz) {
+      const int en = ent[q];
+      const NoiseSamp sp = nz[en];
+      if (sp.temperature > 0.f && sp.top_k > 0 && (sp.top_k & kNoiseGumbel) && (lane & 3) == 0)
+        v = v * (ctd.inv[j] / sp.temperature) + nz_gumbel(sp.seed, start[en] + 1 + j, id);
+    }
+#pragma unroll
+    for (int o = 16; o >= 4; o >>= 1) {
+      const float ov = __shfl_xor_sync(0xffffffffu, v, o);
+      const int oid = __shfl_xor_sync(0xffffffffu, id, o);
+      if (better(ov, oid, v, id)) v = ov, id = oid;
+    }
+    if (lane == 0) s_red[lq][warp] = {v, id};
+  }
+  __syncthreads();
+  if (tid < m) {
+    Cand b = s_red[tid][0];
+#pragma unroll
+    for (int i = 1; i < 8; ++i)
+      if (better(s_red[tid][i].v, s_red[tid][i].id, b.v, b.id)) b = s_red[tid][i];
+    cta[(q0 + tid) * kMarkovCtas + blockIdx.x] = b;
+  }
+  __syncthreads();
+  __threadfence();
+  if (tid == 0) last = atomicAdd(counter, 1u) == gridDim.x - 1;
+  __syncthreads();
+  if (!last) return;
+  __threadfence();
+  for (int lq = warp; lq < m; lq += 8) {
+    const int q = q0 + lq;
+    Cand b{-INFINITY, 1 << 30};
+    const Cand* cq = cta + q * kMarkovCtas;
+    for (int i = lane; i < (int)gridDim.x; i += 32) {
+      const float cv = __ldcg(&cq[i].v);
+      const int ci = __ldcg(&cq[i].id);
+      if (better(cv, ci, b.v, b.id)) b = {cv, ci};
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      const float ov = __shfl_xor_sync(0xffffffffu, b.v, o);
+      const int oid = __shfl_xor_sync(0xffffffffu, b.id, o);
+      if (better(ov, oid, b.v, b.id)) b = {ov, oid};
+    }
+    if (lane == 0) cand[j * kCandStride + q] = b;
+  }
+  __syncthreads();
+  if (tid == 0) *counter = 0;
+}
+
 // The confidence head: conf[j] = [x_j, e_j] . w in fp32 (x_j the head's input before its norm, e_j the Markov
 // embedding of ids[j]); survival[j] = prod_{k <= j} sigmoid(conf[k]) at conf + 8; ids[1..5] = the drafts. A warp
 // per row. BATCH (draft_batch): a block per entry, block q over rows kDraft q .. of hx and emb, column q of the
@@ -1016,6 +1126,33 @@ Draft::Draft(const Weights& w, int rank, Comm* comm, const float2* table, int sl
   }
   ids_ = b.ids;
   conf_ = b.conf;
+  if (const char* e = getenv("DSGB10_DRAFT_FP4"); e && atoi(e) > 0) {
+    const int dfp4 = atoi(e);
+    solo_fp8_dense_ = (dfp4 & 32) != 0;
+    auto mk4 = [&](const uint8_t* W8, const uint8_t* S8, int N, int K, const uint8_t*& W4, const uint8_t*& S4) {
+      uint8_t *w4 = nullptr, *s4 = nullptr;
+      CUDA_CHECK(cudaMalloc(&w4, (size_t)N * K / 2));
+      CUDA_CHECK(cudaMalloc(&s4, (size_t)N * K / 32));
+      dsk::quant_fp8_to_mxf4_l3(W8, S8, w4, s4, N, K, nullptr);
+      W4 = w4;
+      S4 = s4;
+    };
+    if (dfp4 & 16) mk4(w_.main_proj, w_.main_proj_s, kDim / kRanks, kMainK, w_.main_proj_4, w_.main_proj_4s);
+    if ((dfp4 & 64) && w_.head8) mk4(w_.head8, w_.head8_s, kVocabRank, kDim, w_.head4_l3, w_.head4_l3s);
+    for (int i = 0; i < kBlocks; ++i) {
+      BlockW& bw = w_.b[i];
+      if (dfp4 & 1) {
+        mk4(bw.moe.sh_w1, bw.moe.sh_s1, 576, kDim, bw.moe.sh_w1_4, bw.moe.sh_s1_4);
+        mk4(bw.moe.sh_w3, bw.moe.sh_s3, 576, kDim, bw.moe.sh_w3_4, bw.moe.sh_s3_4);
+        mk4(bw.moe.sh_w2, bw.moe.sh_s2, kDim, 576, bw.moe.sh_w2_4, bw.moe.sh_s2_4);
+      }
+      if (dfp4 & 2) mk4(bw.wo_b, bw.wo_b_s, kDim, 2048, bw.wo_b_4, bw.wo_b_4s);
+      if (dfp4 & 4) mk4(bw.wo_a, bw.wo_a_s, 2048, 4096, bw.wo_a_4, bw.wo_a_4s);
+      if (dfp4 & 8) mk4(bw.wq_b, bw.wq_b_s, 8192, kQLora, bw.wq_b_4, bw.wq_b_4s);
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+    if (rank_ == 0) std::printf("dspark: rank 0: DSGB10_DRAFT_FP4=%d (100%% output-lossless)\n", dfp4);
+  }
   {  // blk7: the block rows into device memory, read back (every rank the same environment)
     int* o;
     int got[2] = {-1, -1};
@@ -1085,7 +1222,11 @@ void Draft::accept(const uint16_t* mh, const int* count, const int* pos0, cudaSt
   tap(taps.main_hidden, mh, (size_t)kMaxAcc * kMainK * 2, s);
   launch(accept_prep_kernel, dim3(kMainK / 256, kMaxAcc), dim3(256), 0, s, true, mh, count, pos0, row0, b.hq, b.hs,
          start_out ? start_out : b.start);
-  dsk::gemv_fp8(b.hq, b.hs, kMaxAcc, w_.main_proj, w_.main_proj_s, kDim / kRanks, kMainK, bf(b.mp_r), c8, s);
+  if (w_.main_proj_4)
+    dsk::gemv_mxf4(b.hq, b.hs, kMaxAcc, w_.main_proj_4, w_.main_proj_4s, kDim / kRanks, kMainK, bf(b.mp_r),
+                   dsk::GemvCfg{1, 1, 8}, s);
+  else
+    dsk::gemv_fp8(b.hq, b.hs, kMaxAcc, w_.main_proj, w_.main_proj_s, kDim / kRanks, kMainK, bf(b.mp_r), c8, s);
   const GatherSeg g{b.mp_r, 1280 * 2, b.mp, kDim * 2, 1280 * 2, kMaxAcc};
   comm_->all_gather(&g, 1, s);  // COLLECTIVE: all-gather of main_proj's outputs
   dsk::Fp8Seg seg[kBlocks];
@@ -1102,6 +1243,54 @@ void Draft::accept(const uint16_t* mh, const int* count, const int* pos0, cudaSt
   tap(taps.main_x, b.main_x, (size_t)kMaxAcc * kDim * 2, s);
   comm_->all_gather(gk, kBlocks, s);  // COLLECTIVE: all-gather of the 3 blocks' wkv(main_x)
   attn::kv_write_sets(sets, kMaxAcc, count, pos0, table_, true, s);
+}
+
+// Wave 7A-4: wide batched accept for all rows of a wide batch verify step or batch_prefill step.
+// Reads main_proj and wkv[0..2] ONCE per chunk of <= 256 rows (2 all_gathers vs 2*S), reusing batch_arena scratch.
+void Draft::accept_wide(const uint16_t* mh, int rows, const int* pos, const int* slot, cudaStream_t s) {
+  Buf& b = *b_;
+  if (!b.batch_arena) die("dspark::Draft: accept_wide() before enable_batch()");
+  if (rows < 1 || rows > kMaxHidden) die("dspark::Draft: accept_wide(%d)", rows);
+  constexpr int kChunk = 256;  // 256 * 1280 * 2 = 655,360 B <= RingComm::kBlock (1 MiB)
+  // Scratch carved out of b.bxa (17.2 MB) and b.bxb (17.2 MB) which are free before draft_batch_wide runs:
+  uint8_t* hq = reinterpret_cast<uint8_t*>(b.bxa);
+  uint8_t* hs = hq + (size_t)kChunk * kMainK;
+  uint16_t* mp_r = b.bxb;
+  uint16_t* mp = mp_r + (size_t)kChunk * (kDim / kRanks);
+  uint16_t* mx = mp + (size_t)kChunk * kDim;
+  uint8_t* xq = reinterpret_cast<uint8_t*>(mx + (size_t)kChunk * kDim);
+  uint8_t* xs = xq + (size_t)kChunk * kDim;
+  uint16_t* mkv_r = reinterpret_cast<uint16_t*>(xs + ((size_t)kChunk * (kDim / 32) + 255) / 256 * 256);
+  uint16_t* mkv = mkv_r + (size_t)kBlocks * kChunk * 128;
+  for (int r0 = 0; r0 < rows; r0 += kChunk) {
+    const int m = std::min(kChunk, rows - r0);
+    const uint16_t* mhp = mh + (size_t)r0 * kMainK;
+    if (w_.main_proj_4) {
+      dsk::quant_mxf4_perm_p(bf(mhp), m, kMainK, hq, hs, s);
+      dsk::gemm_mxf4_k64_p(hq, hs, m, w_.main_proj_4, w_.main_proj_4s, kDim / kRanks, kMainK, bf(mp_r), s);
+    } else {
+      dsk::act_quant(bf(mhp), m, kMainK, hq, hs, s);
+      const dsk::Fp8Seg mseg{w_.main_proj, w_.main_proj_s, bf(mp_r), kDim / kRanks};
+      dsk::gemm_fp8_p(hq, hs, m, &mseg, 1, kMainK, s);
+    }
+    const GatherSeg g{mp_r, (kDim / kRanks) * 2, mp, kDim * 2, (kDim / kRanks) * 2, m};
+    comm_->all_gather(&g, 1, s);
+    dsk::rmsnorm(bf(mp), bf(w_.main_norm), m, kDim, kEps, bf(mx), xq, xs, s);
+    dsk::Fp8Seg seg[kBlocks];
+    GatherSeg gk[kBlocks];
+    attn::KvSets sets;
+    sets.n = kBlocks;
+    for (int i = 0; i < kBlocks; ++i) {
+      uint16_t* part = mkv_r + (size_t)i * m * 128;
+      uint16_t* full = mkv + (size_t)i * m * 512;
+      seg[i] = {w_.b[i].wkv, w_.b[i].wkv_s, bf(part), 128};
+      gk[i] = {part, 128 * 2, full, 512 * 2, 128 * 2, m};
+      sets.s[i] = {full, w_.b[i].kv_norm, win(i, slot + r0)};
+    }
+    dsk::gemm_fp8_p(xq, xs, m, seg, kBlocks, kDim, s);
+    comm_->all_gather(gk, kBlocks, s);
+    attn::kv_write_sets_n(sets, m, pos + r0, table_, true, s);
+  }
 }
 
 // mHC before a sublayer: this rank's projection chunks, gathered (or, with the whole projection, all 40 here),
@@ -1138,8 +1327,11 @@ void Draft::draft(const int* token, cudaStream_t s, const int* slot, int rows) {
   const size_t rows_bytes = (size_t)nd * kDim * 2;
   // the pass's prefetch sites (Comm::prefetch; nothing unless DSGB10_L2PF names "d:" budgets)
   auto pf_attn = [&](int site, const BlockW& w) {  // a block's attention weights, in the order it reads them
-    const void* const p[4] = {w.wq_a, w.wkv, w.wq_b, w.wo_a};
-    const size_t n[4] = {(size_t)320 * kDim, (size_t)128 * kDim, (size_t)8192 * kQLora, (size_t)2048 * 4096};
+    const bool pf4 = !solo_fp8_dense_;
+    const void* const p[4] = {w.wq_a, w.wkv, (pf4 && w.wq_b_4) ? w.wq_b_4 : w.wq_b, (pf4 && w.wo_a_4) ? w.wo_a_4 : w.wo_a};
+    const size_t n[4] = {(size_t)320 * kDim, (size_t)128 * kDim,
+                         (pf4 && w.wq_b_4) ? (size_t)8192 * kQLora / 2 : (size_t)8192 * kQLora,
+                         (pf4 && w.wo_a_4) ? (size_t)2048 * 4096 / 2 : (size_t)2048 * 4096};
     comm_->prefetch(site, p, n, 4, s);
   };
   pf_attn(0, w_.b[0]);
@@ -1163,17 +1355,35 @@ void Draft::draft(const int* token, cudaStream_t s, const int* slot, int rows) {
     a.pos = b.pos, a.table = table_, a.qa = b.qa, a.q_norm = w.q_norm, a.qq = b.qq, a.qs = b.qs;
     a.kv_pre = b.kvp, a.kv_norm = w.kv_norm, a.win = win(i, slot);
     attn::decode_prep(a, nd, true, s);
-    dsk::gemv_fp8(b.qq, b.qs, nd, w.wq_b, w.wq_b_s, 8192, kQLora, bf(b.qb), cqb, s);
+    const bool use4 = !solo_fp8_dense_;
+    if (use4 && w.wq_b_4)
+      dsk::gemv_mxf4(b.qq, b.qs, nd, w.wq_b_4, w.wq_b_4s, 8192, kQLora, bf(b.qb), dsk::GemvCfg{1, 1, 8}, s);
+    else
+      dsk::gemv_fp8(b.qq, b.qs, nd, w.wq_b, w.wq_b_s, 8192, kQLora, bf(b.qb), cqb, s);
     tap(taps.q_pre[i], b.qb, (size_t)nd * 8192 * 2, s);
+    const bool fuse_o8 = use4 && w.wo_a_4 && !taps.attn_o[i];
+    uint8_t* o8q = reinterpret_cast<uint8_t*>(b.o);
+    uint8_t* o8s = o8q + (size_t)nd * 8192;
     attn::sparse_attn(b.qb, b.pos, {b.lo, b.hi}, nd, table_, win(i, slot), attn::Compressed{}, nullptr, 0, w.sink,
-                      b.o, kSplits, {b.so, b.sml, kSplits}, s, true);
+                      fuse_o8 ? nullptr : b.o, kSplits, {b.so, b.sml, kSplits}, s, true,
+                      fuse_o8 ? o8q : nullptr, fuse_o8 ? o8s : nullptr);
     tap(taps.attn_o[i], b.o, (size_t)nd * 8192 * 2, s);
-    dsk::gemv_woa(bf(b.o), nd, w.wo_a, w.wo_a_s, 2048, 4096, 1024, nullptr, cw, false, s, b.oq, b.os);
-    dsk::gemv_fp8(b.oq, b.os, nd, w.wo_b, w.wo_b_s, kDim, 2048, bf(b.part), cob, s);
+    if (use4 && w.wo_a_4) {
+      if (!fuse_o8) dsk::act_quant(bf(b.o), nd, 8192, o8q, o8s, s);
+      dsk::gemv_mxf4_woa(o8q, o8s, nd, w.wo_a_4, w.wo_a_4s, 2048, 4096, 1024, b.oq, b.os, dsk::GemvCfg{1, 2, 8}, s);
+    } else {
+      dsk::gemv_woa(bf(b.o), nd, w.wo_a, w.wo_a_s, 2048, 4096, 1024, nullptr, cw, false, s, b.oq, b.os);
+    }
+    if (use4 && w.wo_b_4)
+      dsk::gemv_mxf4(b.oq, b.os, nd, w.wo_b_4, w.wo_b_4s, kDim, 2048, bf(b.part), dsk::GemvCfg{1, 1, 8}, s);
+    else
+      dsk::gemv_fp8(b.oq, b.os, nd, w.wo_b, w.wo_b_s, kDim, 2048, bf(b.part), cob, s);
     {  // draft-pass prefetch site 1: the router rows and the shared expert, under the all-reduce and the FFN's mHC front
-      const void* const p[4] = {w.gate_all, w.moe.sh_w1, w.moe.sh_w3, w.moe.sh_w2};
-      const size_t n[4] = {w.gate_all ? (size_t)kExperts * kDim * 2 : 0, (size_t)576 * kDim, (size_t)576 * kDim,
-                           (size_t)kDim * 576};
+      const bool sh4 = w.moe.sh_w1_4 != nullptr;
+      const void* const p[4] = {w.gate_all, sh4 ? w.moe.sh_w1_4 : w.moe.sh_w1, sh4 ? w.moe.sh_w3_4 : w.moe.sh_w3,
+                                sh4 ? w.moe.sh_w2_4 : w.moe.sh_w2};
+      const size_t shn = sh4 ? (size_t)576 * kDim / 2 : (size_t)576 * kDim;
+      const size_t n[4] = {w.gate_all ? (size_t)kExperts * kDim * 2 : 0, shn, shn, shn};
       comm_->prefetch(1, p, n, 4, s);
     }
     comm_->all_reduce(b.part, false, b.sub, (size_t)nd * kDim, s);  // COLLECTIVE: all-reduce of wo_b's partial
@@ -1362,7 +1572,7 @@ void Draft::draft_batch(const BatchPass& p, cudaStream_t s) {
   const int ndb = draft_rows_batch();
   const int R = ndb * p.n;
   // draft()'s configs: the same k order, split-K slices and folds per output
-  dsk::GemvCfg c8k{1, 1, 8}, cqb{2, 1, 8}, cob{2, 1, 16}, cw{1, 4, 4}, cg{1, 1, 8}, ch{2, 1, 16}, ch8{2, 1, 8};
+  dsk::GemvCfg c8k{1, 1, 8}, cqb{2, 1, 8}, cob{2, 1, 16}, cw{1, 4, 4}, cg{1, 1, 8};
   c8k.tiled = cqb.tiled = cob.tiled = true;
   dsk::MoeCfg mc{};
   mc.down = 4;
@@ -1381,11 +1591,26 @@ void Draft::draft_batch(const BatchPass& p, cudaStream_t s) {
     a.pos = b.bpos, a.table = table_, a.qa = b.bqa, a.q_norm = w.q_norm, a.qq = b.bqq, a.qs = b.bqs;
     a.kv_pre = b.bkvp, a.kv_norm = w.kv_norm, a.win = win(i, p.slot);
     attn::decode_prep(a, R, true, s);
-    dsk::gemv_fp8(b.bqq, b.bqs, R, w.wq_b, w.wq_b_s, 8192, kQLora, bf(b.bqb), cqb, s);
-    attn::sparse_attn(b.bqb, b.bpos, {b.blo, b.bhi}, R, table_, win(i, p.slot), attn::Compressed{}, nullptr, 0, w.sink,
-                      b.bo, kSplits, {b.bso, b.bsml, kSplits}, s, true);
-    dsk::gemv_woa(bf(b.bo), R, w.wo_a, w.wo_a_s, 2048, 4096, 1024, nullptr, cw, false, s, b.boq, b.bos);
-    dsk::gemv_fp8(b.boq, b.bos, R, w.wo_b, w.wo_b_s, kDim, 2048, bf(b.bpart), cob, s);
+    if (w.wq_b_4)
+      dsk::gemv_mxf4(b.bqq, b.bqs, R, w.wq_b_4, w.wq_b_4s, 8192, kQLora, bf(b.bqb), dsk::GemvCfg{1, 1, 8}, s);
+    else
+      dsk::gemv_fp8(b.bqq, b.bqs, R, w.wq_b, w.wq_b_s, 8192, kQLora, bf(b.bqb), cqb, s);
+    const int dsp_sp = R >= 48 ? 1 : std::max(1, std::min(kSplits, (96 + R - 1) / R));
+    if (w.wo_a_4) {
+      uint8_t* o8q = reinterpret_cast<uint8_t*>(b.bo);
+      uint8_t* o8s = o8q + (size_t)R * 8192;
+      attn::sparse_attn(b.bqb, b.bpos, {b.blo, b.bhi}, R, table_, win(i, p.slot), attn::Compressed{}, nullptr, 0, w.sink,
+                        nullptr, dsp_sp, {b.bso, b.bsml, kSplits}, s, true, o8q, o8s);
+      dsk::gemv_mxf4_woa(o8q, o8s, R, w.wo_a_4, w.wo_a_4s, 2048, 4096, 1024, b.boq, b.bos, dsk::GemvCfg{1, 2, 8}, s);
+    } else {
+      attn::sparse_attn(b.bqb, b.bpos, {b.blo, b.bhi}, R, table_, win(i, p.slot), attn::Compressed{}, nullptr, 0, w.sink,
+                        b.bo, dsp_sp, {b.bso, b.bsml, kSplits}, s, true);
+      dsk::gemv_woa(bf(b.bo), R, w.wo_a, w.wo_a_s, 2048, 4096, 1024, nullptr, cw, false, s, b.boq, b.bos);
+    }
+    if (w.wo_b_4)
+      dsk::gemv_mxf4(b.boq, b.bos, R, w.wo_b_4, w.wo_b_4s, kDim, 2048, bf(b.bpart), dsk::GemvCfg{1, 1, 8}, s);
+    else
+      dsk::gemv_fp8(b.boq, b.bos, R, w.wo_b, w.wo_b_s, kDim, 2048, bf(b.bpart), cob, s);
     comm_->all_reduce(b.bpart, false, b.bsub, (size_t)R * kDim, s);  // COLLECTIVE: all-reduce of wo_b's partial
     attn::hc_post(b.bsub, b.bxa, b.bpost, b.bcomb, R, b.bxb, s, true);
     // ---- FFN sublayer: 128 experts, top-3 per row, and the shared expert
@@ -1413,12 +1638,24 @@ void Draft::draft_batch_head(const BatchPass& p, int R, cudaStream_t s) {
   const int ndb = draft_rows_batch(), brows = batch_rows();
   dsk::GemvCfg ch{2, 1, 16}, ch8{2, 1, 8};
   attn::hc_pre(b.bxa, b.bpre, R, w_.norm, b.bhxn, b.bhx, s, true);
-  // stack4: with the FP8 copy kept beside the MXFP4 head (DSGB10_HEAD4_C1), passes of several entries read the FP8 copy
-  // once (the paths below) instead of the MXFP4 head once per entry; one-entry passes and draft() read the MXFP4 head
-  if (w_.head4 && (p.n == 1 || !w_.head8)) {  // at most 8 rows a call: each entry's 5, draft()'s call
+  // Wave 10A: use 88 MB MXFP4 w_.head4 via gemv_fp4w_f32 for R<=16 (c=1..3, single-call +17% at c=2) or
+  // gemm_fp4w_f32_p whenever w_.head8 is absent; above R=16, use the 3-stage cp.async gemm_fp8w_f32_p on w_.head8
+  // (already resident for DSGB10_CERT=1; beats scalar widen+MMA at R>16 on GB10).
+  static const int head4_maxr = getenv("DSGB10_DRAFT_HEAD4_BATCH") ? atoi(getenv("DSGB10_DRAFT_HEAD4_BATCH")) : 16;
+  if (w_.head4 && (R <= dsk::kMaxRows) && (R <= head4_maxr || !w_.head8)) {
+    dsk::gemv_fp4w_f32(bf(b.bhxn), R, w_.head4, w_.head4_s, vrows_, kDim, b.blogits, ch8, s);
+  } else if (w_.head4 && vrows_ == kVocabRank && (R <= head4_maxr || !w_.head8)) {
+    dsk::gemm_fp4w_f32_p(bf(b.bhxn), R, w_.head4, w_.head4_s, kVocabRank, kDim, b.blogits, s);
+  } else if (w_.head4 && (p.n == 1 || !w_.head8)) {
     for (int q = 0; q < p.n; ++q)
       dsk::gemv_fp4w_f32(bf(b.bhxn) + (size_t)q * ndb * kDim, ndb, w_.head4, w_.head4_s, vrows_, kDim,
                          b.blogits + (size_t)q * ndb * kVocabRank, ch8, s);
+  } else if (w_.head4_l3 && R > head4_maxr && vrows_ == kVocabRank) {
+    // Wave 11C: 488-TFLOPS MXFP4 x MXFP4 drafter batch head (82.7 MB vs 165.4 MB FP8, 100% output-lossless)
+    uint8_t* hq4 = reinterpret_cast<uint8_t*>(b.bqb);  // free here: [kWideRows][8192] bf16 >= R * 2720 B
+    uint8_t* hs4 = hq4 + (((size_t)R * (kDim / 2) + 255) & ~(size_t)255);
+    dsk::quant_mxf4_perm_p(bf(b.bhxn), R, kDim, hq4, hs4, s);
+    dsk::gemm_mxf4_k64_f32_p(hq4, hs4, R, w_.head4_l3, w_.head4_l3s, kVocabRank, kDim, b.blogits, s);
   } else if (w_.head8 && R > brows && vrows_ == kVocabRank) {
     // wide64: the FP8 head as one GEMM over every entry's rows (the head read once, not once per 3 entries)
     dsk::gemm_fp8w_f32_p(bf(b.bhxn), R, w_.head8, w_.head8_s, kVocabRank, kDim, b.blogits, s);
@@ -1434,10 +1671,19 @@ void Draft::draft_batch_head(const BatchPass& p, int R, cudaStream_t s) {
   }
   const int ncand = (p.n + 1) & ~1;  // the pass's candidates per step, an even count (argmax_rows's 16 bytes)
   for (int j = 0; j < ndb; ++j) {
-    launch(w_.markov8 ? markov_kernel<true, true> : markov_kernel<false, true>, dim3(vrows_ / 64, p.n), dim3(256), 0,
-           s, true, j, (const int*)b.bids, (const Cand*)b.bgcand, (const int*)nullptr, w_.markov_embed,
-           w_.markov8 ? w_.markov8 : w_.markov_head, w_.markov8_s, (const float*)b.blogits, b.bdl, (float*)nullptr,
-           b.bemb, b.bcta, b.bcand, b.bcounter, kVocabRank * rank_, p.ent, cpl_, (const int*)b.bstart, cpl_td_);
+    if (w_.markov8 && p.n >= 4 && p.n <= kWideEnts) {
+      for (int q0 = 0; q0 < p.n; q0 += kMarkovChunk) {
+        const int m = std::min(kMarkovChunk, p.n - q0);
+        launch(markov_wide_kernel, dim3(vrows_ / 64), dim3(256), 0, s, true, j, q0, m, (const int*)b.bids,
+               (const Cand*)b.bgcand, w_.markov_embed, w_.markov8, w_.markov8_s, (const float*)b.blogits,
+               b.bemb, b.bcta, b.bcand, b.bcounter, kVocabRank * rank_, p.ent, cpl_, (const int*)b.bstart, cpl_td_);
+      }
+    } else {
+      launch(w_.markov8 ? markov_kernel<true, true> : markov_kernel<false, true>, dim3(vrows_ / 64, p.n), dim3(256), 0,
+             s, true, j, (const int*)b.bids, (const Cand*)b.bgcand, (const int*)nullptr, w_.markov_embed,
+             w_.markov8 ? w_.markov8 : w_.markov_head, w_.markov8_s, (const float*)b.blogits, b.bdl, (float*)nullptr,
+             b.bemb, b.bcta, b.bcand, b.bcounter, kVocabRank * rank_, p.ent, cpl_, (const int*)b.bstart, cpl_td_);
+    }
     comm_->argmax_rows(b.bcand + j * kCandStride, b.bgcand + j * kCandStride, ncand, s);  // COLLECTIVE
   }
   launch(conf_kernel<true>, dim3(p.n), dim3(32 * ndb), 0, s, true, (const uint16_t*)b.bhx, (const uint16_t*)b.bemb,
@@ -1462,11 +1708,16 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
   for (int i = 0; i < kBlocks; ++i) {
     const BlockW& w = w_.b[i];
     bmix(b.bxa, R, w.attn_fn, w.attn_fn_all, w.attn_scale, w.attn_base, w.attn_norm, s);
-    for (int r0 = 0; r0 < R; r0 += brows) {  // small matrices: the narrow pass's GEMV calls (its bits)
-      const int m = std::min(brows, R - r0);
-      const dsk::Fp8Seg seg[2] = {{w.wq_a, w.wq_a_s, bf(b.bqa_r) + (size_t)r0 * 320, 320},
-                                  {w.wkv, w.wkv_s, bf(b.bkvp_r) + (size_t)r0 * 128, 128}};
-      dsk::gemv_fp8_multi(b.bxq + (size_t)r0 * kDim, b.bxs + (size_t)r0 * (kDim / 32), m, seg, 2, kDim, c8k, s);
+    if (gemm) {
+      const dsk::Fp8Seg seg[2] = {{w.wq_a, w.wq_a_s, bf(b.bqa_r), 320}, {w.wkv, w.wkv_s, bf(b.bkvp_r), 128}};
+      dsk::gemm_fp8_p(b.bxq, b.bxs, R, seg, 2, kDim, s);
+    } else {
+      for (int r0 = 0; r0 < R; r0 += brows) {  // small matrices: the narrow pass's GEMV calls (its bits)
+        const int m = std::min(brows, R - r0);
+        const dsk::Fp8Seg seg[2] = {{w.wq_a, w.wq_a_s, bf(b.bqa_r) + (size_t)r0 * 320, 320},
+                                    {w.wkv, w.wkv_s, bf(b.bkvp_r) + (size_t)r0 * 128, 128}};
+        dsk::gemv_fp8_multi(b.bxq + (size_t)r0 * kDim, b.bxs + (size_t)r0 * (kDim / 32), m, seg, 2, kDim, c8k, s);
+      }
     }
     const GatherSeg g[2] = {{b.bqa_r, 320 * 2, b.bqa, kQLora * 2, 320 * 2, R},
                             {b.bkvp_r, 128 * 2, b.bkvp, 512 * 2, 128 * 2, R}};
@@ -1480,19 +1731,33 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
       attn::decode_prep(a, m, true, s);
     }
     if (gemm) {
-      const dsk::Fp8Seg qb{w.wq_b, w.wq_b_s, bf(b.bqb), 8192};
-      dsk::gemm_fp8_p(b.bqq, b.bqs, R, &qb, 1, kQLora, s);
+      if (w.wq_b_4) {
+        dsk::rmsnorm_1280_mxf4(bf(b.bqa), bf(w.q_norm), R, kEps, b.bqq, b.bqs, nullptr, nullptr, s);
+        dsk::gemm_mxf4_k64_p(b.bqq, b.bqs, R, w.wq_b_4, w.wq_b_4s, 8192, kQLora, bf(b.bqb), s);
+      } else {
+        const dsk::Fp8Seg qb{w.wq_b, w.wq_b_s, bf(b.bqb), 8192};
+        dsk::gemm_fp8_p(b.bqq, b.bqs, R, &qb, 1, kQLora, s);
+      }
     } else {
       for (int r0 = 0; r0 < R; r0 += brows)
         dsk::gemv_fp8(b.bqq + (size_t)r0 * kQLora, b.bqs + (size_t)r0 * (kQLora / 32), std::min(brows, R - r0),
                       w.wq_b, w.wq_b_s, 8192, kQLora, bf(b.bqb) + (size_t)r0 * 8192, cqb, s);
     }
+    const int dsp_sp = R >= 48 ? 1 : std::max(1, std::min(kSplits, (96 + R - 1) / R));
     attn::sparse_attn(b.bqb, b.bpos, {b.blo, b.bhi}, R, table_, win(i, p.slot), attn::Compressed{}, nullptr, 0, w.sink,
-                      b.bo, kSplits, {b.bso, b.bsml, kSplits}, s, true);
+                      b.bo, dsp_sp, {b.bso, b.bsml, kSplits}, s, true);
     if (gemm) {
-      dsk::gemm_woa_p(bf(b.bo), R, w.wo_a, w.wo_a_s, 2048, 4096, 1024, nullptr, b.boq, b.bos, s);
-      const dsk::Fp8Seg ob{w.wo_b, w.wo_b_s, bf(b.bpart), kDim};
-      dsk::gemm_fp8_p(b.boq, b.bos, R, &ob, 1, 2048, s);
+      if (w.wo_a_4 && w.wo_b_4) {
+        uint8_t* o4q = reinterpret_cast<uint8_t*>(b.bqb);  // free after sparse_attn: [R][8192] bf16 >= R*4352 B
+        uint8_t* o4s = o4q + (((size_t)R * 4096 + 255) & ~(size_t)255);
+        dsk::quant_mxf4_perm_p(bf(b.bo), R, 8192, o4q, o4s, s);
+        dsk::gemm_mxf4_woa_p(o4q, o4s, R, w.wo_a_4, w.wo_a_4s, 2048, 4096, 1024, b.boq, b.bos, s);
+        dsk::gemm_mxf4_k64_p(b.boq, b.bos, R, w.wo_b_4, w.wo_b_4s, kDim, 2048, bf(b.bpart), s);
+      } else {
+        dsk::gemm_woa_p(bf(b.bo), R, w.wo_a, w.wo_a_s, 2048, 4096, 1024, nullptr, b.boq, b.bos, s);
+        const dsk::Fp8Seg ob{w.wo_b, w.wo_b_s, bf(b.bpart), kDim};
+        dsk::gemm_fp8_p(b.boq, b.bos, R, &ob, 1, 2048, s);
+      }
     } else {
       for (int r0 = 0; r0 < R; r0 += brows) {
         const int m = std::min(brows, R - r0);
@@ -1506,12 +1771,30 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
     attn::hc_post(b.bsub, b.bxa, b.bpost, b.bcomb, R, b.bxb, s, true);
     bmix(b.bxb, R, w.ffn_fn, w.ffn_fn_all, w.ffn_scale, w.ffn_base, w.ffn_norm, s);
     if (!w.gate_all) die("dspark::Draft: the wide pass needs the whole router (gate_all)");
-    for (int r0 = 0; r0 < R; r0 += brows)  // 1.3 MB: the narrow pass's GEMV calls
-      dsk::gemv_bf16(bf(b.by) + (size_t)r0 * kDim, std::min(brows, R - r0), w.gate_all, kExperts, kDim,
-                     b.blg + (size_t)r0 * kExperts, nullptr, cg, false, s);
+    if (gemm) {
+      dsk::gemm_bf16_p(bf(b.by), R, w.gate_all, kExperts, kDim, b.blg, s);
+    } else {
+      for (int r0 = 0; r0 < R; r0 += brows)  // 1.3 MB: the narrow pass's GEMV calls
+        dsk::gemv_bf16(bf(b.by) + (size_t)r0 * kDim, std::min(brows, R - r0), w.gate_all, kExperts, kDim,
+                       b.blg + (size_t)r0 * kExperts, nullptr, cg, false, s);
+    }
     launch(router3_kernel<true>, dim3(p.n), dim3(32 * ndb), 0, s, true, (const float*)b.blg, w.gate_bias, b.bidx,
            b.bwts, true);
-    dsk::moe_prefill(b.bxq, b.bxs, R, b.bidx, b.bwts, kExperts, w.moe, b.bpws, b.bymoe, s);
+    static const int wide_moe_bm = [] {
+      const char* e = std::getenv("DSGB10_WIDE_MOE_BM");
+      int v = e ? std::atoi(e) : 64;
+      return (v == 16 || v == 32) ? v : 64;
+    }();
+    dsk::MoePCfg dsh;
+    dsh.tile_rows = wide_moe_bm;
+    if (w.moe.sh_w1_4 && w.moe.sh_w3_4 && w.moe.sh_w2_4) {
+      uint8_t* s4q = reinterpret_cast<uint8_t*>(b.bqb);  // free during FFN: [kWideRows][8192] bf16 >= R * 2720 B
+      uint8_t* s4s = s4q + (((size_t)R * (kDim / 2) + 255) & ~(size_t)255);
+      dsk::quant_mxf4_perm_p(bf(b.by), R, kDim, s4q, s4s, s);
+      dsh.sh_xq4 = s4q;
+      dsh.sh_xs4 = s4s;
+    }
+    dsk::moe_prefill(b.bxq, b.bxs, R, b.bidx, b.bwts, kExperts, w.moe, b.bpws, b.bymoe, s, dsh);
     comm_->all_reduce(b.bymoe, true, b.bsub, (size_t)R * kDim, s);  // COLLECTIVE: all-reduce of the MoE's partial
     attn::hc_post(b.bsub, b.bxb, b.bpost, b.bcomb, R, b.bxa, s, true);
   }

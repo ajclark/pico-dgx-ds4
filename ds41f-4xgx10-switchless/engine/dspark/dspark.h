@@ -35,15 +35,15 @@ int draft_rows_batch();  // 5..kDraft
 inline int batch_ents() { return 16 / draft_rows_batch(); }             // entries of a narrow pass (the kernels' 16 rows)
 inline int batch_rows() { return batch_ents() * draft_rows_batch(); }  // its rows
 inline constexpr int kMaxAcc = 8;   // positions per accept() call
-inline constexpr int kMaxHidden = 64;  // rows of a main_hidden buffer, at most: a batch spec step's (B3; wide64: 64)
+inline constexpr int kMaxHidden = 640;  // rows of a main_hidden buffer, at most: a batch spec step's (Wave 11E: 126 slots)
 // A batch spec step's draft pass over several entries (Draft::draft_batch, docs/batching.md B3 phase 2a): a pass
 // takes at most kBatchEnts entries, kDraft rows each, within the kernels' 16 rows (dsk::kMaxRows,
 // attn::kMaxDecodeRows); kMaxEnts entries keep an anchor and results (the runner's ops::kMaxSess).
-inline constexpr int kMaxEnts = 16;  // blk7: kBatchEnts / kBatchRows are batch_ents() / batch_rows() above
+inline constexpr int kMaxEnts = 126; // blk7: kBatchEnts / kBatchRows are batch_ents() / batch_rows() above
 // wide64 (one-pass drafter): a pass of more than kBatchEnts entries (up to kWideEnts, kWideRows rows) runs its dense
 // projections as prefill GEMMs and its MoE as moe_prefill, the weights read once for every entry (~1 ulp from the
 // 15-row kernels: the drafts may differ, never the verified tokens). kCandStride: a pass's candidates per draft step.
-inline constexpr int kWideEnts = 16, kWideRows = kDraft * kWideEnts, kCandStride = kWideEnts;
+inline constexpr int kWideEnts = 126, kWideRows = kDraft * kWideEnts, kCandStride = kWideEnts;
 inline constexpr int kRanks = 4;
 inline constexpr int kDim = 5120, kHc = 4, kQLora = 1280;
 inline constexpr int kVocab = 129280, kVocabRank = kVocab / kRanks, kMarkov = 256;
@@ -57,6 +57,8 @@ inline constexpr int kCfWords = 2 * kCfIn + kCfHid * kCfIn + kCfHid + kCfD * kCf
 // One block's tensors on this rank (docs/layout.md: names, cuts and tile layouts).
 struct BlockW {
   const uint8_t *wq_a, *wq_a_s, *wkv, *wkv_s, *wq_b, *wq_b_s, *wo_a, *wo_a_s, *wo_b, *wo_b_s;  // e4m3 L1, ue8m0
+  const uint8_t *wq_b_4 = nullptr, *wq_b_4s = nullptr, *wo_a_4 = nullptr, *wo_a_4s = nullptr, *wo_b_4 = nullptr,
+                *wo_b_4s = nullptr;  // Wave 5C: L3 MXFP4 drafter dense weights (DSGB10_DRAFT_FP4)
   const uint16_t *q_norm, *kv_norm, *attn_norm, *ffn_norm;
   const float* sink;                               // [16]: this rank's heads
   const float *attn_fn, *attn_base, *attn_scale;  // mHC; fn [24][5120]: this rank's copy of the stream
@@ -74,6 +76,7 @@ struct BlockW {
 struct Weights {
   BlockW b[kBlocks];
   const uint8_t *main_proj, *main_proj_s;  // e4m3 [1280][15360] L1 (this rank's outputs), ue8m0 [40][480]
+  const uint8_t *main_proj_4 = nullptr, *main_proj_4s = nullptr;  // Wave 5C: L3 MXFP4 main_proj (DSGB10_DRAFT_FP4 bit 16)
   const uint16_t *main_norm, *norm;        // mtp.0.main_norm; mtp.2.norm (the head's)
   const uint16_t* embed;                   // bf16 [129280][5120], the main model's (replicated)
   const uint8_t* head;                     // bf16 [32320][5120] L2, the main model's vocab slice
@@ -90,6 +93,7 @@ struct Weights {
   // before head8 and head_coded, a quarter of the head's bytes; the Markov head as FP8 (markov_fp8()), half its
   // bytes. The drafts' arithmetic changes with them, the tokens cannot.
   const uint8_t *head4 = nullptr, *head4_s = nullptr;      // dsk::gemv_fp4w_f32's layouts, [32320][5120]
+  const uint8_t *head4_l3 = nullptr, *head4_l3s = nullptr;  // Wave 11C: L3 MXFP4 batch head (488T mma_mxf4_k64, DSGB10_DRAFT_FP4 bit 64)
   const uint8_t *markov8 = nullptr, *markov8_s = nullptr;  // e4m3 [32320][256] (markov_fp8()), ue8m0 [1010][8]
 };
 // This rank's tensors from loaded weight files (the first file holding a loaded tensor of a name wins): the
@@ -285,6 +289,8 @@ class Draft {
     const int* slot;   // device [kDraft * n]: each row's session slot
   };
   void enable_batch();
+  // Wave 7A-4: one-pass wide accept over rows [0, rows) of main_hidden into each row's slot[r] at pos[r] (< 0 skipped).
+  void accept_wide(const uint16_t* mh, int rows, const int* pos, const int* slot, cudaStream_t s);
   void draft_batch(const BatchPass& p, cudaStream_t s);
   int* batch_start() const;                      // device [kMaxEnts]: accept()'s start_out + k
   const int* batch_ids(int k) const;             // [6]
@@ -352,6 +358,7 @@ class Draft {
   float cpl_cf_[2] = {1.f, 0.f}, cpl_cfb_[2] = {1.f, 0.f};  // couple: the gate's logit for coupled drafts, A lg + B
   bool cpl_cf_on_ = false, cpl_cfb_on_ = false;
   float cf_tail_[2] = {1.f, 0.f};  // blk7 (DSGB10_CF_TAIL): the gate's logit of drafts past the MLP's depths, A c + B
+  bool solo_fp8_dense_ = false;    // Wave 10A (DSGB10_DRAFT_FP4 bit 5): keep solo draft() dense in FP8, batch in MXFP4
   Buf* b_;
   int* ids_;
   float* conf_;

@@ -59,6 +59,22 @@ struct Params {
   const int* oea_sess = nullptr;
   const int* oea_rows = nullptr;
   int oea_row0 = 0;
+  float prune_tau = 0.f;
+  int prune_mink = kTopK;
+  float sing_tau = 0.f;
+  int sing_mink = kTopK;
+  int sing_row0 = 0;
+  // DSML tool-call exact MoE guard: bypasses solo MoE pruning once token 128825 (｜DSML｜) enters a session's turn
+  const int32_t* dsml_tokens = nullptr;
+  const int32_t* dsml_pos_in = nullptr;
+  const int32_t* dsml_slot_in = nullptr;
+  const int32_t* dsml_sess_in = nullptr;
+  const int32_t* dsml_state = nullptr;
+  int dsml_max_units = 0;
+  int dsml_mink = kTopK;
+  int think_mink = kTopK;
+  bool dsml_guard = false;
+  bool think_guard = false;
 };
 
 // The sorted union of the experts picked by M <= RB rows, with each row's routing weight.
@@ -100,15 +116,144 @@ __device__ void build_union(Union<RB>& U, const Params& a, int M) {
   }
   if (a.logits)
     for (int r = tid >> 5; r < M; r += blockDim.x >> 5) {
+      bool row_exact_route = false;
+      if (oea && (a.dsml_guard || a.think_guard) && a.dsml_tokens && a.dsml_pos_in && a.dsml_slot_in && a.dsml_state && a.dsml_max_units > 0) {
+        const int live_end = a.oea_rows ? *a.oea_rows : (a.oea_row0 + M);
+        const int gr = a.oea_row0 + r;
+        if (gr < live_end) {
+          const int my_sess = a.dsml_sess_in ? a.dsml_sess_in[gr] : 0;
+          int r0 = gr;
+          if (a.dsml_sess_in) {
+            while (r0 > 0 && a.dsml_sess_in[r0 - 1] == my_sess) --r0;
+          } else {
+            r0 = 0;
+          }
+          const int u = min(max(a.dsml_slot_in[r0], 0), a.dsml_max_units - 1);
+          if (a.dsml_guard) {
+            const int dp = a.dsml_state[u];
+            if (dp >= 0 && dp == a.dsml_pos_in[r0] && a.dsml_state[a.dsml_max_units + u] == a.dsml_tokens[r0]) {
+              row_exact_route = true;
+            } else {
+              for (int j = r0; j <= gr; ++j) {
+                if (a.dsml_tokens[j] == 128825) { row_exact_route = true; break; }
+              }
+            }
+          }
+          if (!row_exact_route && a.think_guard) {
+            const int tp = a.dsml_state[2 * a.dsml_max_units + u];
+            bool th = (tp >= 0 && tp == a.dsml_pos_in[r0] && a.dsml_state[3 * a.dsml_max_units + u] == a.dsml_tokens[r0]);
+            for (int j = r0; j <= gr; ++j) {
+              const int tj = a.dsml_tokens[j];
+              if (tj == 128821) th = true;
+              else if (tj == 128822 || tj == 1) th = false;
+            }
+            if (th) row_exact_route = true;
+          }
+        }
+      }
       int id;
       float w;
-      if (oea) router_row_oea(a.logits + (size_t)r * a.E, a.bias, a.E, a.route_scale, U.cmask, a.oea_k0, a.oea_kp, id, w);
+      if (oea && !row_exact_route) router_row_oea(a.logits + (size_t)r * a.E, a.bias, a.E, a.route_scale, U.cmask, a.oea_k0, a.oea_kp, id, w);
       else router_row(a.logits + (size_t)r * a.E, a.bias, a.E, a.route_scale, id, w);
       if ((tid & 31) < kTopK) U.sel_id[r * kTopK + (tid & 31)] = id, U.sel_w[r * kTopK + (tid & 31)] = w;
     }
   __syncthreads();
+  if (a.logits && ((a.prune_tau > 0.f && a.prune_mink < kTopK) || (a.sing_tau > 0.f && a.sing_mink < kTopK))) {
+    __shared__ uint32_t seen_m[kMaskWords], shared_m[kMaskWords];
+    const bool use_sing = (M >= 2) && (a.sing_tau > 0.f) && (a.sing_mink < kTopK);
+    if (use_sing) {
+      if (tid < kMaskWords) seen_m[tid] = 0, shared_m[tid] = 0;
+      __syncthreads();
+      if (tid < ne) {
+        const int eid = U.sel_id[tid];
+        const uint32_t bit = 1u << (eid & 31);
+        if (atomicOr(&seen_m[eid >> 5], bit) & bit) atomicOr(&shared_m[eid >> 5], bit);
+      }
+      __syncthreads();
+    }
+    for (int r = tid; r < M; r += blockDim.x) {
+      bool row_dsml = false;
+      bool row_think = false;
+      if ((a.dsml_guard || a.think_guard) && a.dsml_tokens && a.dsml_pos_in && a.dsml_slot_in && a.dsml_state && a.dsml_max_units > 0) {
+        const int live_end = a.oea_rows ? *a.oea_rows : (a.oea_row0 + M);
+        const int gr = a.oea_row0 + r;
+        if (gr < live_end) {
+          const int my_sess = a.dsml_sess_in ? a.dsml_sess_in[gr] : 0;
+          int r0 = gr;
+          if (a.dsml_sess_in) {
+            while (r0 > 0 && a.dsml_sess_in[r0 - 1] == my_sess) --r0;
+          } else {
+            r0 = 0;
+          }
+          const int u = min(max(a.dsml_slot_in[r0], 0), a.dsml_max_units - 1);
+          if (a.dsml_guard) {
+            const int dp = a.dsml_state[u];
+            if (dp >= 0 && dp == a.dsml_pos_in[r0] && a.dsml_state[a.dsml_max_units + u] == a.dsml_tokens[r0]) {
+              row_dsml = true;
+            } else {
+              for (int j = r0; j < live_end; ++j) {
+                if (a.dsml_sess_in && a.dsml_sess_in[j] != my_sess) break;
+                if (a.dsml_tokens[j] == 128825) { row_dsml = true; break; }
+              }
+            }
+          }
+          if (a.think_guard) {
+            const int tp = a.dsml_state[2 * a.dsml_max_units + u];
+            bool th = (tp >= 0 && tp == a.dsml_pos_in[r0] && a.dsml_state[3 * a.dsml_max_units + u] == a.dsml_tokens[r0]);
+            for (int j = r0; j <= gr; ++j) {
+              const int tj = a.dsml_tokens[j];
+              if (tj == 128821) th = true;
+              else if (tj == 128822 || tj == 1) th = false;
+            }
+            if (th) row_think = true;
+          }
+        }
+      }
+      if ((row_think && a.think_mink >= kTopK) || (row_dsml && a.dsml_mink >= kTopK)) continue;
+      float ws[kTopK];
+      int eids[kTopK], ord[kTopK];
+      float sum_all = 0.f;
+#pragma unroll
+      for (int k = 0; k < kTopK; ++k) {
+        ws[k] = U.sel_w[r * kTopK + k];
+        eids[k] = U.sel_id[r * kTopK + k];
+        ord[k] = k;
+        sum_all += ws[k];
+      }
+      for (int i = 1; i < kTopK; ++i) {
+        int key = ord[i], j = i - 1;
+        while (j >= 0 && ws[ord[j]] < ws[key]) { ord[j + 1] = ord[j]; --j; }
+        ord[j + 1] = key;
+      }
+      const float thr = a.prune_tau * sum_all;
+      const float sthr = a.sing_tau * sum_all;
+      const bool row_sing = !row_dsml && use_sing && (r >= 1 || a.sing_row0 != 0);
+      const int eff_mink = row_dsml ? a.dsml_mink : (row_think ? max(a.prune_mink, a.think_mink) : a.prune_mink);
+      const int eff_smink = row_think ? max(a.sing_mink, a.think_mink) : a.sing_mink;
+      float sum_kept = 0.f;
+      for (int i = 0; i < kTopK; ++i) {
+        const int k = ord[i];
+        const int eid = eids[k];
+        const bool is_shared = use_sing && ((shared_m[eid >> 5] >> (eid & 31)) & 1u);
+        bool drop = false;
+        if (row_sing) {
+          if (is_shared) drop = false;  // FREE: already loaded from DRAM by another row in this step
+          else drop = (i >= eff_smink && ws[k] < sthr) || (a.prune_tau > 0.f && i >= eff_mink && ws[k] < thr);
+        } else {
+          drop = (a.prune_tau > 0.f) && (i >= eff_mink) && (ws[k] < thr);
+        }
+        if (drop) ws[k] = 0.f;
+        else sum_kept += ws[k];
+      }
+      const float renorm = sum_kept > 0.f ? (sum_all / sum_kept) : 1.f;
+#pragma unroll
+      for (int k = 0; k < kTopK; ++k) U.sel_w[r * kTopK + k] = ws[k] * renorm;
+    }
+    __syncthreads();
+  }
   int id = 0;
   float w = 0.f;
+  bool keep = false;
   if (tid < ne) {
     if (a.logits) {
       id = U.sel_id[tid], w = U.sel_w[tid];
@@ -116,7 +261,8 @@ __device__ void build_union(Union<RB>& U, const Params& a, int M) {
       id = __ldcg(a.idx + tid);
       w = __ldcg(a.wts + tid);
     }
-    atomicOr(&U.mask[id >> 5], 1u << (id & 31));
+    keep = (!(a.prune_tau > 0.f) && !(a.sing_tau > 0.f)) || (w > 0.f);
+    if (keep) atomicOr(&U.mask[id >> 5], 1u << (id & 31));
   }
   __syncthreads();
   if (tid < 32) {
@@ -130,7 +276,7 @@ __device__ void build_union(Union<RB>& U, const Params& a, int M) {
     if (tid == 31) U.n = incl;
   }
   __syncthreads();
-  if (tid < ne) {
+  if (tid < ne && keep) {
     int r = U.pre[id >> 5] + __popc(U.mask[id >> 5] & ((1u << (id & 31)) - 1));
     int m = tid / kTopK;
     U.id[r] = id;
@@ -309,7 +455,8 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK) k_moe_up(Params a) {
   };
 
   int task = blockIdx.x;
-  bool pre = task < kJB;  // the first task is the shared expert's: its weights need nothing upstream
+  const bool sh4 = a.w.sh_w1_4 != nullptr;
+  bool pre = task < kJB && !sh4;  // the first task is the shared expert's: its weights need nothing upstream
   if (pre) {
     setup8(task);
     load8(c8a, s8a, p0);
@@ -338,7 +485,7 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK) k_moe_up(Params a) {
       }
     const bool sh = task < kJB;
     const int u = sh ? 0 : task / kJB - 1, jb = task % kJB;
-    if (sh) {
+    if (sh && !sh4) {
       if (!pre) {
         setup8(jb);
         load8(c8a, s8a, p0);
@@ -351,14 +498,19 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK) k_moe_up(Params a) {
         comp8(c8b, s8b, p + KH);
       }
     } else {
-      const int e = U.id[u];
+      const int e = sh ? 0 : U.id[u];
       const uint8_t* w4[NT];
       const uint8_t* sr4[NT];
 #pragma unroll
       for (int i = 0; i < NT; ++i) {
         const int ti = wi_n * NT + i, tile = 2 * jb + (ti & 1);
-        w4[i] = (ti < 2 ? a.w.w1 : a.w.w3) + (size_t)e * kW13 + (size_t)tile * (kP1 * 512) + lane * 16;
-        sr4[i] = (ti < 2 ? a.w.s1 : a.w.s3) + (size_t)e * kS13 + (size_t)tile * (kP1 * 32) + g * 4;
+        if (sh) {
+          w4[i] = (ti < 2 ? a.w.sh_w1_4 : a.w.sh_w3_4) + (size_t)tile * (kP1 * 512) + lane * 16;
+          sr4[i] = (ti < 2 ? a.w.sh_s1_4 : a.w.sh_s3_4) + (size_t)tile * (kP1 * 32) + g * 4;
+        } else {
+          w4[i] = (ti < 2 ? a.w.w1 : a.w.w3) + (size_t)e * kW13 + (size_t)tile * (kP1 * 512) + lane * 16;
+          sr4[i] = (ti < 2 ? a.w.s1 : a.w.s3) + (size_t)e * kS13 + (size_t)tile * (kP1 * 32) + g * 4;
+        }
       }
       uint4 ba[KU][NT], bb[KU][NT];
       uint32_t sa[KU][NT], sb[KU][NT];
@@ -448,8 +600,8 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK) k_moe_up(Params a) {
 #pragma unroll
         for (int i = 0; i < NT; ++i) {
           const int ti = wi_n * NT + i, tile = 2 * jb + (ti & 1);
-          const ScaleCode& k = ti < 2 ? a.w.c1 : a.w.c3;
-          cw[i] = k.code + ((size_t)e * kT13 + tile) * kB13;
+          const ScaleCode& k = sh ? (ti < 2 ? a.w.sh_c1 : a.w.sh_c3) : (ti < 2 ? a.w.c1 : a.w.c3);
+          cw[i] = k.code + ((sh ? 0 : (size_t)e * kT13) + tile) * kB13;
           b4[i] = k.base4;
           fl[i] = code_flags_up(cw[i], p0);
         }
@@ -633,7 +785,8 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up_r16(Params a) 
   };
 
   int task = blockIdx.x;
-  bool pre = task < kJB;  // the first task is the shared expert's: its weights need nothing upstream
+  const bool sh4 = a.w.sh_w1_4 != nullptr;
+  bool pre = task < kJB && !sh4;  // the first task is the shared expert's: its weights need nothing upstream
   if (pre) {
     setup8(task);
     load8(c8a, s8a, p0);
@@ -655,7 +808,7 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up_r16(Params a) 
       for (int h = 0; h < 2; ++h) c[i][h][0] = c[i][h][1] = c[i][h][2] = c[i][h][3] = 0.f;
     const bool sh = task < kJB;
     const int u = sh ? 0 : task / kJB - 1, jb = task % kJB;
-    if (sh) {
+    if (sh && !sh4) {
       if (!pre) {
         setup8(jb);
         load8(c8a, s8a, p0);
@@ -668,14 +821,19 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up_r16(Params a) 
         comp8(c8b, s8b, p + KH);
       }
     } else {
-      const int e = U.id[u];
+      const int e = sh ? 0 : U.id[u];
       const uint8_t* w4[NT];
       const uint8_t* sr4[NT];
 #pragma unroll
       for (int i = 0; i < NT; ++i) {
         const int ti = wi_n * NT + i, tile = 2 * jb + (ti & 1);
-        w4[i] = (ti < 2 ? a.w.w1 : a.w.w3) + (size_t)e * kW13 + (size_t)tile * (kP1 * 512) + lane * 16;
-        sr4[i] = (ti < 2 ? a.w.s1 : a.w.s3) + (size_t)e * kS13 + (size_t)tile * (kP1 * 32) + g * 4;
+        if (sh) {
+          w4[i] = (ti < 2 ? a.w.sh_w1_4 : a.w.sh_w3_4) + (size_t)tile * (kP1 * 512) + lane * 16;
+          sr4[i] = (ti < 2 ? a.w.sh_s1_4 : a.w.sh_s3_4) + (size_t)tile * (kP1 * 32) + g * 4;
+        } else {
+          w4[i] = (ti < 2 ? a.w.w1 : a.w.w3) + (size_t)e * kW13 + (size_t)tile * (kP1 * 512) + lane * 16;
+          sr4[i] = (ti < 2 ? a.w.s1 : a.w.s3) + (size_t)e * kS13 + (size_t)tile * (kP1 * 32) + g * 4;
+        }
       }
       uint4 ba[KU][NT], bb[KU][NT];
       uint32_t sa[KU][NT], sb[KU][NT];
@@ -713,8 +871,8 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up_r16(Params a) 
 #pragma unroll
         for (int i = 0; i < NT; ++i) {
           const int ti = wi_n * NT + i, tile = 2 * jb + (ti & 1);
-          const ScaleCode& k = ti < 2 ? a.w.c1 : a.w.c3;
-          cw[i] = k.code + ((size_t)e * kT13 + tile) * kB13;
+          const ScaleCode& k = sh ? (ti < 2 ? a.w.sh_c1 : a.w.sh_c3) : (ti < 2 ? a.w.c1 : a.w.c3);
+          cw[i] = k.code + ((sh ? 0 : (size_t)e * kT13) + tile) * kB13;
           b4[i] = k.base4;
           fl[i] = code_flags_up(cw[i], p0);
         }
@@ -832,19 +990,17 @@ __global__ void __launch_bounds__(32 * W) k_moe_down(Params a) {
   const bool live = g < M, odd = lane & 1, lo = t < 2;
   const int tile0 = blockIdx.x * R;
   build_union(U, a, M);  // the router (gate) finished before moe_up let this grid start
-  const int nr = U.n * R, nunits = nr + 2 * R;
+  const bool sh4 = a.w.sh_w2_4 != nullptr;
+  const int nr = U.n * R, nunits = nr + (sh4 ? R : 2 * R);
 
-  // CS: a routed unit's step takes its group's code word (scale_code) or, flagged raw, the raw group. A unit's
-  // code words sit one a lane (x: lane p holds step p's; a shared unit's u16 scales likewise) and its first
-  // four raw groups eight lanes each (y), shuffled out per step: two registers a buffer instead of nine (with
-  // nine, the 512-thread variant spills right after its loads, stalling on them). The raw groups' loads need
-  // the unit's flags: each warp reads its units' flags into shared memory first (before pdl_wait, while
-  // moe_up finishes).
-  __shared__ uint32_t sfl[CS ? kLowRows * kTopK * R : 1];
+  __shared__ uint32_t sfl[CS ? (kLowRows * kTopK + 1) * R : 1];
   if constexpr (CS) {
+    const int nfl = nr + (sh4 ? R : 0);
 #pragma unroll 1
-    for (int q = warp + W * lane; q < nr; q += 32 * W)
-      sfl[q] = __ldg(a.w.c2.code + ((size_t)U.id[q / R] * kT2 + tile0 + q % R) * kB2 + kP2);
+    for (int q = warp + W * lane; q < nfl; q += 32 * W) {
+      if (q < nr) sfl[q] = __ldg(a.w.c2.code + ((size_t)U.id[q / R] * kT2 + tile0 + q % R) * kB2 + kP2);
+      else sfl[q] = __ldg(a.w.sh_c2.code + (size_t)(tile0 + (q - nr)) * kB2 + kP2);
+    }
     __syncwarp();
   }
   auto load_cs = [&](uint4 (&b)[kP2], uint32_t& x, uint32_t& y, int q) {
@@ -856,6 +1012,12 @@ __global__ void __launch_bounds__(32 * W) k_moe_down(Params a) {
       for (int p = 0; p < kP2; ++p) b[p] = ldg_stream128(w + p * 512);
       code_load_down(a.w.c2.code + (e * kT2 + tile) * kB2, a.w.s2 + e * kS2 + (size_t)tile * (kP2 * 32), sfl[q], lane,
                      x, y);
+    } else if (sh4) {
+      const int tile = tile0 + (q - nr);
+      const uint8_t* w = a.w.sh_w2_4 + (size_t)tile * (kP2 * 512) + lane * 16;
+#pragma unroll
+      for (int p = 0; p < kP2; ++p) b[p] = ldg_stream128(w + p * 512);
+      code_load_down(a.w.sh_c2.code + (size_t)tile * kB2, a.w.sh_s2_4 + (size_t)tile * (kP2 * 32), sfl[q], lane, x, y);
     } else {
       const int qq = q - nr, tile = tile0 + qq / 2, nt = 2 * tile + (qq & 1);
       const uint8_t* w = a.w.sh_w2 + (size_t)nt * 8 * kInter + g * 64 + 16 * t;
@@ -867,22 +1029,25 @@ __global__ void __launch_bounds__(32 * W) k_moe_down(Params a) {
   auto comp_cs = [&](const uint4 (&b)[kP2], uint32_t x, uint32_t y, int q) {
     float c[2][4] = {};
     int slot, col;
-    if (q < nr) {
-      const int u = q / R;
-      slot = u;
-      col = 16 * (q % R);
-      const uint8_t* arow = a.hq + ((size_t)u * kMaxRows + (live ? g : 0)) * kInter + 8 * t;
-      const uint8_t* srow = a.hs + ((size_t)u * kMaxRows + (live ? g : 0)) * kJB;
-      code_steps_down(sfl[q], x, y, g, a.w.c2.base4,
-                      a.w.s2 + (size_t)U.id[u] * kS2 + (size_t)(tile0 + q % R) * (kP2 * 32), [&](int p, uint32_t sc) {
-                        uint2 av[2];
-                        uint32_t sfa[2];
-                        act_frag(av, sfa, arow, srow, p, live, odd);
-                        mma4(c[0], av[0], b[p].x, sfa[0], sc & 0xFFu);
-                        mma4(c[0], av[1], b[p].y, sfa[1], (sc >> 8) & 0xFFu);
-                        mma4(c[1], av[0], b[p].z, sfa[0], (sc >> 16) & 0xFFu);
-                        mma4(c[1], av[1], b[p].w, sfa[1], sc >> 24);
-                      });
+    if (q < nr || sh4) {
+      const bool is_sh = q >= nr;
+      const int u = is_sh ? 0 : q / R;
+      slot = is_sh ? U.n : u;
+      col = 16 * (is_sh ? (q - nr) : (q % R));
+      const uint8_t* arow = a.hq + ((size_t)(is_sh ? kSlotSh : u) * kMaxRows + (live ? g : 0)) * kInter + 8 * t;
+      const uint8_t* srow = a.hs + ((size_t)(is_sh ? kSlotSh : u) * kMaxRows + (live ? g : 0)) * kJB;
+      const uint32_t base4 = is_sh ? a.w.sh_c2.base4 : a.w.c2.base4;
+      const uint8_t* sr = is_sh ? (a.w.sh_s2_4 + (size_t)(tile0 + (q - nr)) * (kP2 * 32))
+                                : (a.w.s2 + (size_t)U.id[u] * kS2 + (size_t)(tile0 + q % R) * (kP2 * 32));
+      code_steps_down(sfl[q], x, y, g, base4, sr, [&](int p, uint32_t sc) {
+        uint2 av[2];
+        uint32_t sfa[2];
+        act_frag(av, sfa, arow, srow, p, live, odd);
+        mma4(c[0], av[0], b[p].x, sfa[0], sc & 0xFFu);
+        mma4(c[0], av[1], b[p].y, sfa[1], (sc >> 8) & 0xFFu);
+        mma4(c[1], av[0], b[p].z, sfa[0], (sc >> 16) & 0xFFu);
+        mma4(c[1], av[1], b[p].w, sfa[1], sc >> 24);
+      });
     } else {
       const int qq = q - nr;
       slot = U.n;
@@ -902,7 +1067,7 @@ __global__ void __launch_bounds__(32 * W) k_moe_down(Params a) {
       __nv_bfloat16* o = outs + ((size_t)slot * M + g) * (16 * R) + col + 2 * t;
       o[0] = __float2bfloat16_rn(c[0][0]);
       o[1] = __float2bfloat16_rn(c[0][1]);
-      if (q < nr) {
+      if (q < nr || sh4) {
         o[8] = __float2bfloat16_rn(c[1][0]);
         o[9] = __float2bfloat16_rn(c[1][1]);
       }
@@ -914,6 +1079,12 @@ __global__ void __launch_bounds__(32 * W) k_moe_down(Params a) {
       const size_t e = U.id[u];
       const uint8_t* w = a.w.w2 + e * kW2 + (size_t)tile * (kP2 * 512) + lane * 16;
       const uint8_t* sr = a.w.s2 + e * kS2 + (size_t)tile * (kP2 * 32) + g * 4;
+#pragma unroll
+      for (int p = 0; p < kP2; ++p) b[p] = ldg_stream128(w + p * 512), s[p] = ldg_stream32(sr + p * 32);
+    } else if (sh4) {
+      const int tile = tile0 + (q - nr);
+      const uint8_t* w = a.w.sh_w2_4 + (size_t)tile * (kP2 * 512) + lane * 16;
+      const uint8_t* sr = a.w.sh_s2_4 + (size_t)tile * (kP2 * 32) + g * 4;
 #pragma unroll
       for (int p = 0; p < kP2; ++p) b[p] = ldg_stream128(w + p * 512), s[p] = ldg_stream32(sr + p * 32);
     } else {
@@ -928,12 +1099,13 @@ __global__ void __launch_bounds__(32 * W) k_moe_down(Params a) {
   auto comp = [&](const uint4 (&b)[kP2], const uint32_t (&s)[kP2], int q) {
     float c[2][4] = {};
     int slot, col;
-    if (q < nr) {
-      const int u = q / R;
-      slot = u;
-      col = 16 * (q % R);
-      const uint8_t* arow = a.hq + ((size_t)u * kMaxRows + (live ? g : 0)) * kInter + 8 * t;
-      const uint8_t* srow = a.hs + ((size_t)u * kMaxRows + (live ? g : 0)) * kJB;
+    if (q < nr || sh4) {
+      const bool is_sh = q >= nr;
+      const int u = is_sh ? 0 : q / R;
+      slot = is_sh ? U.n : u;
+      col = 16 * (is_sh ? (q - nr) : (q % R));
+      const uint8_t* arow = a.hq + ((size_t)(is_sh ? kSlotSh : u) * kMaxRows + (live ? g : 0)) * kInter + 8 * t;
+      const uint8_t* srow = a.hs + ((size_t)(is_sh ? kSlotSh : u) * kMaxRows + (live ? g : 0)) * kJB;
 #pragma unroll
       for (int p = 0; p < kP2; ++p) {
         uint2 av[2];
@@ -963,7 +1135,7 @@ __global__ void __launch_bounds__(32 * W) k_moe_down(Params a) {
       __nv_bfloat16* o = outs + ((size_t)slot * M + g) * (16 * R) + col + 2 * t;
       o[0] = __float2bfloat16_rn(c[0][0]);
       o[1] = __float2bfloat16_rn(c[0][1]);
-      if (q < nr) {
+      if (q < nr || sh4) {
         o[8] = __float2bfloat16_rn(c[1][0]);
         o[9] = __float2bfloat16_rn(c[1][1]);
       }
@@ -1024,12 +1196,16 @@ __global__ void __launch_bounds__(32 * W, 1) k_moe_down_r16(Params a) {
   const bool live = g < M, live2 = g + 8 < M, odd = lane & 1, lo = t < 2, slive = odd ? live2 : live;
   const int tile0 = blockIdx.x * R;
   build_union(U, a, M);  // the router (gate) finished before moe_up let this grid start
-  const int nr = U.n * R, nunits = nr + 2 * R, nround = (nunits + W - 1) / W;
-  __shared__ uint32_t sfl[CS ? RB * kTopK * R : 1];  // CS: k_moe_down's flags
+  const bool sh4 = a.w.sh_w2_4 != nullptr;
+  const int nr = U.n * R, nunits = nr + (sh4 ? R : 2 * R), nround = (nunits + W - 1) / W;
+  __shared__ uint32_t sfl[CS ? (RB * kTopK + 1) * R : 1];  // CS: k_moe_down's flags
   if constexpr (CS) {
+    const int nfl = nr + (sh4 ? R : 0);
 #pragma unroll 1
-    for (int q = warp + W * lane; q < nr; q += 32 * W)
-      sfl[q] = __ldg(a.w.c2.code + ((size_t)U.id[q / R] * kT2 + tile0 + q % R) * kB2 + kP2);
+    for (int q = warp + W * lane; q < nfl; q += 32 * W) {
+      if (q < nr) sfl[q] = __ldg(a.w.c2.code + ((size_t)U.id[q / R] * kT2 + tile0 + q % R) * kB2 + kP2);
+      else sfl[q] = __ldg(a.w.sh_c2.code + (size_t)(tile0 + (q - nr)) * kB2 + kP2);
+    }
     __syncwarp();
   }
 
@@ -1039,6 +1215,12 @@ __global__ void __launch_bounds__(32 * W, 1) k_moe_down_r16(Params a) {
       const size_t e = U.id[u];
       const uint8_t* w = a.w.w2 + e * kW2 + (size_t)tile * (kP2 * 512) + lane * 16;
       const uint8_t* sr = a.w.s2 + e * kS2 + (size_t)tile * (kP2 * 32) + g * 4;
+#pragma unroll
+      for (int p = 0; p < kP2; ++p) b[p] = ldg_stream128(w + p * 512), s[p] = ldg_stream32(sr + p * 32);
+    } else if (sh4) {
+      const int tile = tile0 + (q - nr);
+      const uint8_t* w = a.w.sh_w2_4 + (size_t)tile * (kP2 * 512) + lane * 16;
+      const uint8_t* sr = a.w.sh_s2_4 + (size_t)tile * (kP2 * 32) + g * 4;
 #pragma unroll
       for (int p = 0; p < kP2; ++p) b[p] = ldg_stream128(w + p * 512), s[p] = ldg_stream32(sr + p * 32);
     } else {
@@ -1053,13 +1235,13 @@ __global__ void __launch_bounds__(32 * W, 1) k_moe_down_r16(Params a) {
   // unit q's outputs (bf16) into o [row][column of its tile]
   auto comp = [&](const uint4 (&b)[kP2], const uint32_t (&s)[kP2], int q, __nv_bfloat16 (&o)[RB][16]) {
     float c[2][4] = {};
-    const bool sh = q >= nr;
+    const bool sh = q >= nr, sh_fp8 = sh && !sh4;
     const int slot = sh ? RB * kTopK : q / R;
-    const uint8_t* base = a.hq + (size_t)slot * RB * kInter + (sh ? 16 * (t & 1) + 8 * (t >> 1) : 8 * t);
+    const uint8_t* base = a.hq + (size_t)slot * RB * kInter + (sh_fp8 ? 16 * (t & 1) + 8 * (t >> 1) : 8 * t);
     const uint8_t* arow = base + (size_t)(live ? g : 0) * kInter;
     const uint8_t* arow2 = base + (size_t)(live2 ? g + 8 : 0) * kInter;
     const uint8_t* srowm = a.hs + ((size_t)slot * RB + (odd ? (live2 ? g + 8 : 0) : (live ? g : 0))) * kJB;
-    if (!sh) {
+    if (!sh_fp8) {
 #pragma unroll
       for (int p = 0; p < kP2; ++p) {
         uint2 av[2], av2[2];
@@ -1079,14 +1261,14 @@ __global__ void __launch_bounds__(32 * W, 1) k_moe_down_r16(Params a) {
         mma8h(c[0], av, av2, sfa, b[p], s[p], lo);
       }
     }
-    const int col = sh ? 8 * ((q - nr) & 1) + 2 * t : 2 * t;  // the shared expert: one 8-row half per unit
+    const int col = sh_fp8 ? 8 * ((q - nr) & 1) + 2 * t : 2 * t;
     if (live) {
       o[g][col] = __float2bfloat16_rn(c[0][0]), o[g][col + 1] = __float2bfloat16_rn(c[0][1]);
-      if (!sh) o[g][col + 8] = __float2bfloat16_rn(c[1][0]), o[g][col + 9] = __float2bfloat16_rn(c[1][1]);
+      if (!sh_fp8) o[g][col + 8] = __float2bfloat16_rn(c[1][0]), o[g][col + 9] = __float2bfloat16_rn(c[1][1]);
     }
     if (live2) {
       o[g + 8][col] = __float2bfloat16_rn(c[0][2]), o[g + 8][col + 1] = __float2bfloat16_rn(c[0][3]);
-      if (!sh) o[g + 8][col + 8] = __float2bfloat16_rn(c[1][2]), o[g + 8][col + 9] = __float2bfloat16_rn(c[1][3]);
+      if (!sh_fp8) o[g + 8][col + 8] = __float2bfloat16_rn(c[1][2]), o[g + 8][col + 9] = __float2bfloat16_rn(c[1][3]);
     }
   };
   auto load_cs = [&](uint4 (&b)[kP2], uint32_t& x, uint32_t& y, int q) {
@@ -1098,6 +1280,12 @@ __global__ void __launch_bounds__(32 * W, 1) k_moe_down_r16(Params a) {
       for (int p = 0; p < kP2; ++p) b[p] = ldg_stream128(w + p * 512);
       code_load_down(a.w.c2.code + (e * kT2 + tile) * kB2, a.w.s2 + e * kS2 + (size_t)tile * (kP2 * 32), sfl[q], lane,
                      x, y);
+    } else if (sh4) {
+      const int tile = tile0 + (q - nr);
+      const uint8_t* w = a.w.sh_w2_4 + (size_t)tile * (kP2 * 512) + lane * 16;
+#pragma unroll
+      for (int p = 0; p < kP2; ++p) b[p] = ldg_stream128(w + p * 512);
+      code_load_down(a.w.sh_c2.code + (size_t)tile * kB2, a.w.sh_s2_4 + (size_t)tile * (kP2 * 32), sfl[q], lane, x, y);
     } else {
       const int qq = q - nr, tile = tile0 + qq / 2, nt = 2 * tile + (qq & 1);
       const uint8_t* w = a.w.sh_w2 + (size_t)nt * 8 * kInter + g * 64 + 16 * t;
@@ -1108,15 +1296,17 @@ __global__ void __launch_bounds__(32 * W, 1) k_moe_down_r16(Params a) {
   };
   auto comp_cs = [&](const uint4 (&b)[kP2], uint32_t x, uint32_t y, int q, __nv_bfloat16 (&o)[RB][16]) {
     float c[2][4] = {};
-    const bool sh = q >= nr;
+    const bool sh = q >= nr, sh_fp8 = sh && !sh4;
     const int slot = sh ? RB * kTopK : q / R;
-    const uint8_t* base = a.hq + (size_t)slot * RB * kInter + (sh ? 16 * (t & 1) + 8 * (t >> 1) : 8 * t);
+    const uint8_t* base = a.hq + (size_t)slot * RB * kInter + (sh_fp8 ? 16 * (t & 1) + 8 * (t >> 1) : 8 * t);
     const uint8_t* arow = base + (size_t)(live ? g : 0) * kInter;
     const uint8_t* arow2 = base + (size_t)(live2 ? g + 8 : 0) * kInter;
     const uint8_t* srowm = a.hs + ((size_t)slot * RB + (odd ? (live2 ? g + 8 : 0) : (live ? g : 0))) * kJB;
-    if (!sh) {
-      code_steps_down(sfl[q], x, y, g, a.w.c2.base4,
-                      a.w.s2 + (size_t)U.id[q / R] * kS2 + (size_t)(tile0 + q % R) * (kP2 * 32), [&](int p, uint32_t sc) {
+    if (!sh_fp8) {
+      const uint32_t base4 = sh ? a.w.sh_c2.base4 : a.w.c2.base4;
+      const uint8_t* sr = sh ? (a.w.sh_s2_4 + (size_t)(tile0 + (q - nr)) * (kP2 * 32))
+                             : (a.w.s2 + (size_t)U.id[q / R] * kS2 + (size_t)(tile0 + q % R) * (kP2 * 32));
+      code_steps_down(sfl[q], x, y, g, base4, sr, [&](int p, uint32_t sc) {
                         uint2 av[2], av2[2];
                         uint32_t sfa[2];
                         act_frag2(av, av2, sfa, arow, arow2, srowm, p, live, live2, slive);
@@ -1134,14 +1324,14 @@ __global__ void __launch_bounds__(32 * W, 1) k_moe_down_r16(Params a) {
         mma8h(c[0], av, av2, sfa, b[p], __shfl_sync(~0u, x, p), lo);
       }
     }
-    const int col = sh ? 8 * ((q - nr) & 1) + 2 * t : 2 * t;
+    const int col = sh_fp8 ? 8 * ((q - nr) & 1) + 2 * t : 2 * t;
     if (live) {
       o[g][col] = __float2bfloat16_rn(c[0][0]), o[g][col + 1] = __float2bfloat16_rn(c[0][1]);
-      if (!sh) o[g][col + 8] = __float2bfloat16_rn(c[1][0]), o[g][col + 9] = __float2bfloat16_rn(c[1][1]);
+      if (!sh_fp8) o[g][col + 8] = __float2bfloat16_rn(c[1][0]), o[g][col + 9] = __float2bfloat16_rn(c[1][1]);
     }
     if (live2) {
       o[g + 8][col] = __float2bfloat16_rn(c[0][2]), o[g + 8][col + 1] = __float2bfloat16_rn(c[0][3]);
-      if (!sh) o[g + 8][col + 8] = __float2bfloat16_rn(c[1][2]), o[g + 8][col + 9] = __float2bfloat16_rn(c[1][3]);
+      if (!sh_fp8) o[g + 8][col + 8] = __float2bfloat16_rn(c[1][2]), o[g + 8][col + 9] = __float2bfloat16_rn(c[1][3]);
     }
   };
   // round k's units folded into this thread's sums: per output, its tile's routed units of the round in
@@ -1161,7 +1351,7 @@ __global__ void __launch_bounds__(32 * W, 1) k_moe_down_r16(Params a) {
         if (q >= nr) break;
         if (U.rows[q / R] >> m & 1) x += __bfloat162float(ob[jj][m][c16]);
       }
-      const int js = nr + 2 * tile + (c16 >> 3) - k * W;
+      const int js = nr + (sh4 ? tile : (2 * tile + (c16 >> 3))) - k * W;
       if (js >= 0 && js < W) x += __bfloat162float(ob[js][m][c16]);
       v[j] = x;
     }
@@ -1970,7 +2160,9 @@ void moe_rows(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const
 
 void moe_routed(const uint8_t* xq, const uint8_t* xs, int M, const float* logits, const float* bias, int E,
                 float route_scale, const MoeWeights& w, void* ws, float* y, MoeCfg cfg, cudaStream_t st, int* idx_out,
-                float* wts_out, const int* oea_sess, const int* oea_rows, int oea_row0) {
+                float* wts_out, const int* oea_sess, const int* oea_rows, int oea_row0, const int32_t* dsml_tokens,
+                const int32_t* dsml_pos_in, const int32_t* dsml_slot_in, const int32_t* dsml_sess_in,
+                const int32_t* dsml_state, int dsml_max_units) {
   if (M < 1 || M > kMaxRows || E < kTopK || E > 32 * kMaskWords) die("moe_routed: M=%d E=%d", M, E);
   if (!idx_out != !wts_out) die("moe_routed: idx_out and wts_out go together");
   uint8_t* hq = static_cast<uint8_t*>(ws);
@@ -1982,7 +2174,7 @@ void moe_routed(const uint8_t* xq, const uint8_t* xs, int M, const float* logits
     static int v[3] = {0, 0, 1 << 30};
     if (const char* e = getenv("DSGB10_OEA")) {
       int k0 = 0, kp = 0, mr = 0;
-      if (sscanf(e, "%d,%d,%d", &k0, &kp, &mr) == 3 && k0 >= 1 && k0 < kTopK && kp >= kTopK && kp <= 16 && mr >= 2) {
+      if (sscanf(e, "%d,%d,%d", &k0, &kp, &mr) == 3 && k0 >= 1 && k0 < kTopK && kp >= kTopK && kp <= 24 && mr >= 2) {
         v[0] = k0, v[1] = kp, v[2] = mr;
         fprintf(stderr, "moe: DSGB10_OEA re-routing on: keep top %d, prefer the batch's core among top %d, from %d rows\n", k0, kp, mr);
       } else {
@@ -1993,6 +2185,61 @@ void moe_routed(const uint8_t* xq, const uint8_t* xs, int M, const float* logits
   }();
   p.oea_k0 = oea[0], p.oea_kp = oea[1], p.oea_min = oea[2];
   p.oea_sess = oea_sess, p.oea_rows = oea_rows, p.oea_row0 = oea_row0;
+  struct PruneCfg {
+    float tau;
+    int mink;
+    float sing_tau;
+    int sing_mink;
+    int sing_row0;
+  };
+  static const PruneCfg prune = [] {
+    PruneCfg r{0.f, kTopK, 0.f, kTopK, 0};
+    if (const char* e = getenv("DSGB10_MOE_PRUNE")) {
+      const int n = sscanf(e, "%f,%d,%f,%d,%d", &r.tau, &r.mink, &r.sing_tau, &r.sing_mink, &r.sing_row0);
+      if (n >= 2 && r.tau >= 0.f && r.tau <= 1.f && r.mink >= 1 && r.mink <= kTopK) {
+        if (r.sing_mink < 1) r.sing_mink = 1;
+        if (r.sing_mink > kTopK) r.sing_mink = kTopK;
+        fprintf(stderr, "moe: DSGB10_MOE_PRUNE on: tau=%.3f mink=%d sing_tau=%.3f sing_mink=%d sing_row0=%d\n",
+                r.tau, r.mink, r.sing_tau, r.sing_mink, r.sing_row0);
+      } else {
+        die("DSGB10_MOE_PRUNE=%s: expected TAU,MINK[,SING_TAU,SING_MINK[,SING_ROW0]]", e);
+      }
+    }
+    return r;
+  }();
+  static const bool dsml_exact = [] {
+    const char* e = getenv("DSGB10_DSML_EXACT");
+    return !e || atoi(e) != 0;
+  }();
+  static const bool think_exact = [] {
+    const char* e = getenv("DSGB10_THINK_EXACT");
+    int v = e ? atoi(e) : 1;
+    return (v & 2) != 0;
+  }();
+  p.prune_tau = prune.tau, p.prune_mink = prune.mink;
+  p.sing_tau = prune.sing_tau, p.sing_mink = prune.sing_mink, p.sing_row0 = prune.sing_row0;
+  if ((dsml_exact || think_exact) && dsml_tokens && dsml_state) {
+    p.dsml_tokens = dsml_tokens;
+    p.dsml_pos_in = dsml_pos_in;
+    p.dsml_slot_in = dsml_slot_in;
+    p.dsml_sess_in = dsml_sess_in;
+    p.dsml_state = dsml_state;
+    p.dsml_max_units = dsml_max_units;
+    p.dsml_guard = dsml_exact;
+    p.think_guard = think_exact;
+    static const int dmk = [] {
+      const char* e = getenv("DSGB10_DSML_PRUNE_MINK");
+      int v = e ? atoi(e) : kTopK;
+      return v < 1 ? 1 : v > kTopK ? kTopK : v;
+    }();
+    static const int tmk = [] {
+      const char* e = getenv("DSGB10_THINK_MINK");
+      int v = e ? atoi(e) : 3;
+      return v < 1 ? 1 : v > kTopK ? kTopK : v;
+    }();
+    p.dsml_mink = dmk;
+    p.think_mink = tmk;
+  }
   run_moe(p, cfg, st);
 }
 

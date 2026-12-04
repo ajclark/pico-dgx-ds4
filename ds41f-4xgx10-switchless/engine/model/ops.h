@@ -25,7 +25,7 @@ enum : int32_t { kSpecOff = 0, kSpecGiven = 1, kSpecVerify = 2 };
 // - kGateMarginal: draft j while survival[j - 1] >= thresh * (step_ms[j] - step_ms[j - 1]), thresh then
 //   being the tokens per ms of the steps so far.
 enum : int32_t { kGateThresh = 0, kGateRatio = 1, kGateMarginal = 2 };
-constexpr int kMaxSess = 16;  // sessions in a step, at most (docs/batching.md, B2; wide64: no longer kMaxRows)
+constexpr int kMaxSess = 126; // sessions in a step, at most (docs/batching.md, B2; Wave 11E: up to 126 slots)
 // The runner's kernels whose launch geometry holds the rows (sample's grid and posted bytes, fused.cu's block
 // sizes) launch as they did before B4 up to kLowRows rows, and sized for kMaxRows past them (as dsk's
 // row_budget): a step of at most 8 rows runs the kernels and launches it ran.
@@ -38,6 +38,7 @@ static_assert(kSessTok <= kMaxSessRows, "a session's spec rows fit its rows of a
 // tokens today's sampler keeps (noise hashed from seed, position and token id, as the untruncated sampler's), and its
 // drafts may be coupled (DSGB10_GCOUPLE, dspark.h). Never set unless DSGB10_GSAMPLE is: every path is then today's.
 constexpr int32_t kSampGumbel = 1 << 30;
+constexpr int32_t kSampExact = 1 << 29;  // Wave 11: disable RELAX_P (e.g. structured JSON response_format)
 // Copy drafts (DSGB10_COPY, docs/copy.md): the host's predicted tokens for entries of a batch verify step, by
 // position. Window w says "entry ent's token at position pos0 + j is copy_tok[off + j]", j < n; [0] is a token the
 // host knows. The device uses a window when the entry's first row (its real token, at a position inside the window)
@@ -123,8 +124,10 @@ enum : uint32_t { kSampApprox = 1 };
 // One step's result in pinned memory (a ring of kOutSlots, by StepIn::step), the same on every rank. Its
 // rows are the step's, up to kMaxRows (a batch step's) or kMaxSessRows (one session's).
 struct SampleOut {
-  uint32_t seq;  // StepIn::step + 1, written last
-  uint32_t ctl;  // rank 0's control word as the step read it
+  uint32_t seq;       // StepIn::step + 1, written last
+  uint32_t pad_seq_;  // 8-byte alignment for 64-bit ctl
+  uint64_t ctl;       // rank 0's control word lo (bits 0..63: slots 0..63)
+  uint64_t ctl_hi;    // rank 0's control word hi (bits 0..62: slots 64..126, bit 63: kCtlPauseHi)
   int32_t rows;  // rows of row[]: the step's rows; a verify step's: the tokens it emits (accepted drafts,
                  // then the token after them), row[j] and top_*[j] from row j's distribution
   int32_t n_top;  // the most top logprobs of any session; row r has its own session's n_top
@@ -173,9 +176,10 @@ struct SpecState {
 // max_rows (kLowRows or kMaxRows, row_budget): the grid, a block per row, and the bytes each rank posts; the
 // step's rows must not exceed it (a captured launch serves every step of its graph: the one-session spec graph's
 // kLowRows, a batch graph's kMaxRows).
-void sample(const comm::DevChannel& ch, const float* logits, int vocab0, const StepIn* in, const uint32_t* ctl,
+void sample(const comm::DevChannel& ch, const float* logits, int vocab0, const StepIn* in, const uint64_t* ctl,
             SampleOut* outs, int32_t* fb, uint32_t* counter, cudaStream_t s, SpecState* ss = nullptr,
-            int max_rows = kDecodeRows);
+            int max_rows = kDecodeRows, int32_t* dsml_state = nullptr);
+void stamp_nohead(const StepIn* in, SampleOut* outs, cudaStream_t s);
 
 // x [R][4][5120] = embed[tokens[r]] in every copy; pre_mix [R][4] = (1, 0, 0, 0).
 void embed(const bf16* table, const int* tokens, int R, bf16* x, float* pre_mix, cudaStream_t s);
@@ -212,6 +216,16 @@ void engram_combine(const bf16* x, const uint8_t* gath, int R, bf16* y, cudaStre
 // the separate kernels.
 void allreduce_hc(const comm::DevChannel& ch, const void* part, bool f32, int R, const bf16* res, const float* post,
                   const float* comb, const float* pre, bf16* stream, bf16* yraw, bf16* sub, cudaStream_t s);
+// Wide bulk all-reduce fused with hc_post + hc_pre(norm_w=nullptr) in the gather phase (eliminates sub DRAM round-trip
+// and hc_post_pre launch). When f32 && bf16_wire, converts fp32 partial to bf16 on the wire for half RS bytes.
+void allreduce_bulk_hc(const comm::DevChannel& ch, const void* part, bool f32, bool bf16_wire, int R, const bf16* res,
+                       const float* post, const float* comb, const float* pre, bf16* stream, bf16* yraw, bf16* sub,
+                       cudaStream_t s);
+// Wave 8A: column-strip [col0, col0 + cols) variant of allreduce_bulk_hc for stream-overlapped wide MoE / wo_b.
+// part has stride part_stride (kDim when sliced from [R][kDim], or cols when contiguous [R][cols]); blocks limits SM share.
+void allreduce_bulk_hc_strip(const comm::DevChannel& ch, const void* part, bool f32, bool bf16_wire, int R, int col0,
+                             int cols, int part_stride, const bf16* res, const float* post, const float* comb,
+                             const float* pre, bf16* stream, bf16* yraw, bf16* sub, int blocks, cudaStream_t s);
 // allreduce_hc with the sublayer's mixes riding along (single-pass mHC needs them only here): chunks
 // [nchunks][R][25] is attn::hc_project of this rank's copy (columns [5120 rank, 5120 rank + 5120) of
 // res); their sum in chunk order is sent with part, the four ranks' sums are added in rank order, and

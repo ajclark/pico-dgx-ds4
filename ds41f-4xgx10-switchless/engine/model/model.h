@@ -38,7 +38,7 @@ using ops::SampleOut;
 // are picked by the request's own noise. Greedy requests are never on it.
 int gsample_mode();  // model.cu: DSGB10_GSAMPLE, read once
 inline int32_t gsample_top_k(int32_t top_k, float temperature, float top_p, bool seeded) {
-  int32_t k = top_k > 0 ? (top_k < ops::kSampGumbel ? top_k : ops::kSampGumbel - 1) : 0;
+  int32_t k = top_k > 0 ? (top_k < ops::kSampExact ? top_k : ops::kSampExact - 1) : 0;
   const int mode = gsample_mode();
   if (mode <= 0) return top_k > 0 ? k : top_k;
   const bool trunc = k > 0 || top_p < 1.f;
@@ -118,6 +118,9 @@ enum : uint32_t {
   kFlagLogits = 4,     // all-gather the full logits; rank 0 hands them to Sink::logits
   kFlagInjectSub = 8,  // also the FFN's input stream (mid), after it was dumped
   kFlagProfile = 16,   // every rank starts the CUDA profiler's capture range (nsys) before this step
+  kFlagNoHead = 32,    // Wave 5A: skip LM head + sampler collective (intermediate batch_tf prefill steps)
+  kFlagSpecAccept = 64,  // Wave 7A-4: populate DSpark KV windows during batch_prefill via accept_wide
+  kFlagPrefillCed = 128, // Wave 10C: packed CED prefill (L=0..19 all rows, L=20..39 last 128 rows/session)
 };
 
 // Rank 0's view into a step (eager steps only), for the golden comparison.
@@ -256,7 +259,7 @@ class Model {
   const SampleOut& wait(uint64_t n);
   // Rank 0's control word: every step's sampling reads it when it runs and hands it to every rank
   // (SampleOut::ctl), e.g. to stop a decode loop that runs ahead of the host on all ranks at once.
-  void set_ctl(uint32_t v);
+  void set_ctl(uint64_t v, uint64_t hi = 0);
   // Prefill: positions [a, a + M) (M <= Options::prefill_rows) through every layer, with the tokens of
   // set_tokens(). Window snapshots (state_snap) of session `handle` at the positions `snaps`, all in
   // (a, a + M], are taken on the way. With sp the last row is sampled: returns its step number (wait()
@@ -281,6 +284,12 @@ class Model {
   size_t prefill_init(comm::Ring& ring);
   uint64_t prefill(int a, int M, const Sampling* sp = nullptr, int handle = -1, const std::vector<int>& snaps = {},
                    bool ced = false);
+  // Wave 7B-1 / 10C: packed multi-session prefill for N cold or warm prompts (pos0[k] + lens[k] <= 16384, sum(lens) <= prefill_cap()).
+  // Runs all N prompts in one 40-layer prefill pass (DP=4 NVFP4/MXFP4), samples the N final tokens, and populates
+  // each slot's window ring, compressed KV/carry, and (when spec_accept) DSpark KV windows.
+  int prefill_cap() const;
+  uint64_t prefill_batch(int N, const int* slots, const int* lens, const int32_t* tokens, const Sampling* sp,
+                         bool spec_accept = true, const int* pos0 = nullptr, bool ced = false);
   // The last prefill chunk's GPU time in ms (waits for the chunk): [0] the encoder (layers 0-19; every
   // layer without ced), [1] CED's projection, keep and replay, [2] the head and the sampling, [3] the
   // draft module's windows.

@@ -44,6 +44,7 @@ struct Spec {
   int bents = 0;         // entries a batch step takes at most: min(kMaxSess, Options::slots)
   size_t bnodes = 0;     // in the last batch graph's bodies (the switch's and the ifs')
   int* row0 = nullptr;   // device [kMaxSess]: entry k's first row of the step
+  int* acc_pos = nullptr;  // Wave 7A-4: device [kMaxRows]: accepted pos[r] (-1 skipped) for accept_wide
   int* stab = nullptr;   // device [kMaxSess][dspark::kMaxAcc]: entry k's slot table (every entry its slot)
   int* bent = nullptr;   // device [kMaxSess]: the entries on, in order (spec_batch_passes)
   int* pstab = nullptr;  // device [kMaxSess][ops::kDrafts]: the passes' slot tables, by the entries on

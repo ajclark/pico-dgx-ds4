@@ -54,6 +54,8 @@ struct AttnArgs {
   float scale;
   int nwin, nblocks, per_split, splits;
   uint16_t* out;
+  uint8_t* out_q;
+  uint8_t* out_s;
   float* po;
   float* pml;
 };
@@ -131,6 +133,7 @@ __global__ void __launch_bounds__(128) attn_kernel(AttnArgs a) {
       }
       kvalid[key] = my_kp >= 0;
     }
+    if (blk >= a.nwin && __syncthreads_count(lane < 16 && my_kp >= 0) == 0) continue;
     if (blk < a.nwin) {  // e4m3 x ue8m0 per 32: lane holds elements 16 lane .. +15
       uint4 c[16];
       uint32_t e[16];
@@ -274,14 +277,59 @@ __global__ void __launch_bounds__(128) attn_kernel(AttnArgs a) {
   }
   if (a.splits == 1) {
     float d0 = __fadd_rn(l0, expf(__fsub_rn(a.sink[g], m0))), d1 = __fadd_rn(l1, expf(__fsub_rn(a.sink[g + 8], m1)));
-    uint16_t* orow = a.out + (size_t)r * kHeads * kHead;
+    uint16_t* orow = a.out ? a.out + (size_t)r * kHeads * kHead : nullptr;
+    if (a.out_q) {
+      uint8_t* qrow = a.out_q + (size_t)r * kHeads * kHead;
+      uint8_t* srow = a.out_s + (size_t)r * kHeads * (kHead / 32);
 #pragma unroll
-    for (int i = 0; i < 16; ++i) {
-      int d = warp * 128 + i * 8 + 2 * t;
-      *reinterpret_cast<uint32_t*>(orow + g * kHead + d) =
-          finish_pair(__fdiv_rn(o[i][0], d0), __fdiv_rn(o[i][1], d0), d, tb);
-      *reinterpret_cast<uint32_t*>(orow + (g + 8) * kHead + d) =
-          finish_pair(__fdiv_rn(o[i][2], d1), __fdiv_rn(o[i][3], d1), d, tb);
+      for (int b = 0; b < 4; ++b) {
+        uint32_t p0[4], p1[4];
+        float v0[8], v1[8];
+        float amax0 = 0.f, amax1 = 0.f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          const int i = b * 4 + k;
+          const int d = warp * 128 + i * 8 + 2 * t;
+          p0[k] = finish_pair(__fdiv_rn(o[i][0], d0), __fdiv_rn(o[i][1], d0), d, tb);
+          p1[k] = finish_pair(__fdiv_rn(o[i][2], d1), __fdiv_rn(o[i][3], d1), d, tb);
+          if (orow) {
+            *reinterpret_cast<uint32_t*>(orow + g * kHead + d) = p0[k];
+            *reinterpret_cast<uint32_t*>(orow + (g + 8) * kHead + d) = p1[k];
+          }
+          v0[2 * k] = bf2f((uint16_t)(p0[k] & 0xFFFFu));
+          v0[2 * k + 1] = bf2f((uint16_t)(p0[k] >> 16));
+          v1[2 * k] = bf2f((uint16_t)(p1[k] & 0xFFFFu));
+          v1[2 * k + 1] = bf2f((uint16_t)(p1[k] >> 16));
+          amax0 = fmaxf(amax0, fmaxf(fabsf(v0[2 * k]), fabsf(v0[2 * k + 1])));
+          amax1 = fmaxf(amax1, fmaxf(fabsf(v1[2 * k]), fabsf(v1[2 * k + 1])));
+        }
+        amax0 = fmaxf(amax0, __shfl_xor_sync(0xffffffffu, amax0, 1));
+        amax0 = fmaxf(amax0, __shfl_xor_sync(0xffffffffu, amax0, 2));
+        amax1 = fmaxf(amax1, __shfl_xor_sync(0xffffffffu, amax1, 1));
+        amax1 = fmaxf(amax1, __shfl_xor_sync(0xffffffffu, amax1, 2));
+        const float s0 = fp8_block_scale(amax0), s1 = fp8_block_scale(amax1);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          const int d = warp * 128 + (b * 4 + k) * 8 + 2 * t;
+          const uint16_t q0 = (uint16_t)fp8_code(v0[2 * k], s0) | ((uint16_t)fp8_code(v0[2 * k + 1], s0) << 8);
+          const uint16_t q1 = (uint16_t)fp8_code(v1[2 * k], s1) | ((uint16_t)fp8_code(v1[2 * k + 1], s1) << 8);
+          *reinterpret_cast<uint16_t*>(qrow + g * kHead + d) = q0;
+          *reinterpret_cast<uint16_t*>(qrow + (g + 8) * kHead + d) = q1;
+        }
+        if (t == 0 && a.out_s) {
+          srow[g * (kHead / 32) + warp * 4 + b] = f_to_ue8m0(s0);
+          srow[(g + 8) * (kHead / 32) + warp * 4 + b] = f_to_ue8m0(s1);
+        }
+      }
+    } else {
+#pragma unroll
+      for (int i = 0; i < 16; ++i) {
+        int d = warp * 128 + i * 8 + 2 * t;
+        *reinterpret_cast<uint32_t*>(orow + g * kHead + d) =
+            finish_pair(__fdiv_rn(o[i][0], d0), __fdiv_rn(o[i][1], d0), d, tb);
+        *reinterpret_cast<uint32_t*>(orow + (g + 8) * kHead + d) =
+            finish_pair(__fdiv_rn(o[i][2], d1), __fdiv_rn(o[i][3], d1), d, tb);
+      }
     }
   } else {
     size_t base = ((size_t)r * a.splits + split) * kHeads;
@@ -302,7 +350,7 @@ __global__ void __launch_bounds__(128) attn_kernel(AttnArgs a) {
 // before the PDL wait)
 __global__ void __launch_bounds__(128) attn_combine_kernel(const float* po, const float* pml, const float* sink,
                                                            const int* pos, const float2* table, int splits,
-                                                           uint16_t* out) {
+                                                           uint16_t* out, uint8_t* out_q, uint8_t* out_s) {
   int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x * 4;
   pdl_trigger();
   float sk = sink[h];
@@ -331,14 +379,28 @@ __global__ void __launch_bounds__(128) attn_combine_kernel(const float* po, cons
   l = __fadd_rn(l, expf(__fsub_rn(sk, m)));
   uint32_t w0 = finish_pair(__fdiv_rn(acc[0], l), __fdiv_rn(acc[1], l), rope, cs0);
   uint32_t w1 = finish_pair(__fdiv_rn(acc[2], l), __fdiv_rn(acc[3], l), rope, cs1);
-  *reinterpret_cast<uint2*>(out + ((size_t)r * kHeads + h) * kHead + d) = make_uint2(w0, w1);
+  const size_t rh = (size_t)r * kHeads + h;
+  if (out) *reinterpret_cast<uint2*>(out + rh * kHead + d) = make_uint2(w0, w1);
+  if (out_q) {
+    const float f0 = bf2f((uint16_t)(w0 & 0xFFFFu)), f1 = bf2f((uint16_t)(w0 >> 16));
+    const float f2 = bf2f((uint16_t)(w1 & 0xFFFFu)), f3 = bf2f((uint16_t)(w1 >> 16));
+    float amax = fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3)));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+    const float sc = fp8_block_scale(amax);
+    const uint32_t q4 = (uint32_t)fp8_code(f0, sc) | ((uint32_t)fp8_code(f1, sc) << 8) |
+                        ((uint32_t)fp8_code(f2, sc) << 16) | ((uint32_t)fp8_code(f3, sc) << 24);
+    *reinterpret_cast<uint32_t*>(out_q + rh * kHead + d) = q4;
+    if ((threadIdx.x & 7) == 0 && out_s) out_s[rh * (kHead / 32) + (threadIdx.x >> 3)] = f_to_ue8m0(sc);
+  }
 }
 
 }  // namespace
 
 void sparse_attn(const uint16_t* q_pre, const int* pos, WinBounds wb, int rows, const float2* table, Window win,
                  Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out, int splits,
-                 AttnScratch scratch, cudaStream_t s, bool pdl) {
+                 AttnScratch scratch, cudaStream_t s, bool pdl, uint8_t* out_q, uint8_t* out_s) {
   static bool once = [] {
     CUDA_CHECK(cudaFuncSetAttribute(attn_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)kAttnSmem));
     return true;
@@ -365,13 +427,15 @@ void sparse_attn(const uint16_t* q_pre, const int* pos, WinBounds wb, int rows, 
   a.splits = (a.nblocks + a.per_split - 1) / a.per_split;
   if (a.splits > 1 && a.splits > scratch.max_splits) die("sparse_attn: %d splits, scratch for %d", a.splits, scratch.max_splits);
   a.out = out;
+  a.out_q = out_q;
+  a.out_s = out_s;
   a.po = scratch.o;
   a.pml = scratch.ml;
   launch(attn_kernel, dim3(a.splits, rows), dim3(128), kAttnSmem, s, pdl, a);
   CUDA_CHECK(cudaGetLastError());
   if (a.splits > 1) {
     launch(attn_combine_kernel, dim3(rows, kHeads), dim3(kHead / 4), 0, s, pdl, (const float*)scratch.o,
-           (const float*)scratch.ml, sink, pos, table, a.splits, out);
+           (const float*)scratch.ml, sink, pos, table, a.splits, out, out_q, out_s);
     CUDA_CHECK(cudaGetLastError());
   }
 }

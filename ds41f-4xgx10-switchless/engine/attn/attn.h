@@ -173,7 +173,8 @@ struct WinBounds {
 // path). (Merging in the main launch, by each row's last CTA, measured slower: one CTA reads every split.)
 void sparse_attn(const uint16_t* q_pre, const int* pos, WinBounds wb, int rows, const float2* table, Window win,
                  Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out, int splits,
-                 AttnScratch scratch, cudaStream_t s, bool pdl = false);
+                 AttnScratch scratch, cudaStream_t s, bool pdl = false, uint8_t* out_q = nullptr,
+                 uint8_t* out_s = nullptr);
 
 // ---- mHC ----------------------------------------------------------------------------------------
 // The residual stream is x [rows][4][5120] bf16 (kHcDim = 20480 flattened). A sublayer's mixes are
@@ -196,6 +197,9 @@ void hc_pre(const uint16_t* x, const float* pre, int rows, const uint16_t* norm_
 // pdl: a PDL launch (the decode path; the layer runner fuses this with the sublayer's all-reduce).
 void hc_post(const uint16_t* sub, const uint16_t* res, const float* post, const float* comb, int rows, uint16_t* y,
              cudaStream_t s, bool pdl = false);
+// Fused hc_post + hc_pre(norm_w=nullptr): writes both stream y [rows][4][5120] and collapsed y_raw [rows][5120] in one vectorized pass (bit-identical).
+void hc_post_pre(const uint16_t* sub, const uint16_t* res, const float* post, const float* comb, const float* pre,
+                 int rows, uint16_t* y, uint16_t* y_raw, cudaStream_t s, bool pdl = false);
 
 // ---- the fused decode path ----------------------------------------------------------------------
 // A decode or verify step (rows <= kMaxDecodeRows) in few launches, each bit-identical to the kernels above
@@ -277,6 +281,17 @@ struct KvSets {
 };
 void kv_write_sets(const KvSets& sets, int max_rows, const int* count, const int* pos0, const float2* table, bool pdl,
                    cudaStream_t s, const int* pos = nullptr);
+// Wave 7A-4: wide kv_write_sets for arbitrary rows >= 1 (rows with pos[r] < 0 skipped).
+void kv_write_sets_n(const KvSets& sets, int rows, const int* pos, const float2* table, bool pdl, cudaStream_t s);
+// Wave 7B-1 / 10C: packed multi-session kv_write: writes quantized fp8 KV to BOTH linear buffer (slot = seg_base ? seg_base[row]+pos[row] : row)
+// and each row's persistent session ring buffer (slot = pos[row] & ring.mask in unit ring.slot[row]).
+void kv_write_packed(const uint16_t* kv_pre, const uint16_t* norm_w, const int* pos, const float2* table,
+                     uint8_t* lin_kv, uint8_t* lin_sc, Window ring, int rows, cudaStream_t s,
+                     const int* seg_len = nullptr, const int* seg_base = nullptr);
+// Wave 10C: copy each warm session's historical window keys [pos0[k]-pre_cnt[k] .. pos0[k]-1] from its persistent
+// ring into packed linear buffer lin_kv/lin_sc at [lin_off[k] .. lin_off[k]+pre_cnt[k]) before kv_write_packed.
+void kv_copy_ring_prefix(Window ring, const int* lin_off, const int* pos0, const int* pre_cnt, const int* unit,
+                         int N, uint8_t* lin_kv, uint8_t* lin_sc, cudaStream_t s);
 // One selection's output: the top kmax (positions, or pool blocks) and their keys, rows `stride` apart.
 struct IndexSel {
   int kmax = 0;

@@ -32,6 +32,48 @@ __device__ __forceinline__ void mma_e4m3_e2m1(float d[4], uint32_t a0, uint32_t 
         "r"(sfb), "h"((uint16_t)0), "h"((uint16_t)0));
 }
 
+// Blackwell native 488-TFLOPS MXFP4 x MXFP4 (m16n8k64, scale_vec::2X, ue8m0 block-32 scales).
+__device__ __forceinline__ void mma_mxf4_k64(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                             uint32_t b0, uint32_t b1, uint32_t sa, uint32_t sb) {
+  asm("mma.sync.aligned.kind::mxf4.block_scale.scale_vec::2X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue8m0 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0, 0}, %11, {0, 0};\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sa), "r"(sb));
+}
+
+__device__ __forceinline__ uint32_t e2m1x2_pack(float lo, float hi) {
+  uint32_t q;
+  asm("{.reg .b8 b; cvt.rn.satfinite.e2m1x2.f32 b, %1, %2; cvt.u32.u8 %0, b;}" : "=r"(q) : "f"(hi), "f"(lo));
+  return q;
+}
+
+__device__ __forceinline__ uint32_t act_scale_byte_fp4(float amax) {
+  float v = fmaxf(amax, 1e-6f) * (1.0f / 6.0f);
+  uint32_t b = __float_as_uint(v);
+  uint32_t e = ((b >> 23) & 0xFFu) + ((b & 0x7FFFFFu) != 0);
+  return e < 1u ? 1u : (e > 254u ? 254u : e);
+}
+
+// Quantize 32 floats across one warp into 4 uint32_t packed e2m1 words matching MoE B-weight L3 layout:
+// word[t] (t=0..3) holds linear nibbles [8t..8t+7], plus 1 ue8m0 scale byte.
+__device__ __forceinline__ void warp_quant_mxf4_perm(float v, uint32_t* out4, uint8_t* out_sc) {
+  const int lane = threadIdx.x & 31;
+  float amax = fabsf(v);
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+  const uint32_t ex = act_scale_byte_fp4(amax);
+  const float inv = __uint_as_float((254u - ex) << 23);
+  const float qv = v * inv;
+  const float qv_hi = __shfl_xor_sync(0xffffffffu, qv, 1);
+  const uint32_t p2 = e2m1x2_pack(qv, qv_hi);
+  const uint32_t b0 = __shfl_sync(0xffffffffu, p2, 8 * lane + 0);
+  const uint32_t b1 = __shfl_sync(0xffffffffu, p2, 8 * lane + 2);
+  const uint32_t b2 = __shfl_sync(0xffffffffu, p2, 8 * lane + 4);
+  const uint32_t b3 = __shfl_sync(0xffffffffu, p2, 8 * lane + 6);
+  if (lane < 4) out4[lane] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+  if (lane == 0) *out_sc = (uint8_t)ex;
+}
+
 // D += A(16x16, bf16) * B(16x8, bf16). a0 = A[g][2t,2t+1], a1 = A[g+8][..], a2 = A[g][2t+8,2t+9],
 // a3 = A[g+8][..]; b0 = B[col g][2t,2t+1], b1 = B[col g][2t+8,2t+9].
 __device__ __forceinline__ void mma_bf16(float d[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
@@ -49,6 +91,22 @@ __device__ __forceinline__ uint32_t e2m1x4_expand(uint32_t v16) {
 
 // ue8m0 byte -> 2^(e-127) as fp32 (e >= 1).
 __device__ __forceinline__ float ue8m0_to_f32(uint32_t e) { return __uint_as_float(e << 23); }
+
+__device__ __forceinline__ float e4m3_to_f32(uint32_t b8) {
+  uint32_t h2;
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"((uint16_t)(b8 & 0xFFu)));
+  float f;
+  asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"((uint16_t)(h2 & 0xFFFFu)));
+  return f;
+}
+
+__device__ __forceinline__ float e2m1_nibble_to_f32(uint32_t nib) {
+  uint32_t h2;
+  asm("{ .reg .b8 b, z; mov.b16 {b, z}, %1; cvt.rn.f16x2.e2m1x2 %0, b; }" : "=r"(h2) : "h"((uint16_t)(nib & 0xFu)));
+  float f;
+  asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"((uint16_t)(h2 & 0xFFFFu)));
+  return f;
+}
 
 // The reference's per-32 activation scale: 2^ceil(log2(amax / 448)) with amax clamped at 1e-4,
 // computed from fp32 bits like the tilelang kernel. Returns the ue8m0 byte.
@@ -320,7 +378,7 @@ __device__ __forceinline__ void router_row(const float* logits, const float* bia
 // keep the row's natural picks in rank order. The weights: router_row's formula over the chosen scores. One warp.
 __device__ __forceinline__ void router_row_oea(const float* logits, const float* bias, int E, float route_scale,
                                                const uint32_t* cmask, int k0, int kp, int& id_out, float& w_out) {
-  constexpr int kPer = 16, kMaxP = 16;
+  constexpr int kPer = 16, kMaxP = 24;
   const int lane = threadIdx.x & 31;
   float sc[kPer], key[kPer];
 #pragma unroll

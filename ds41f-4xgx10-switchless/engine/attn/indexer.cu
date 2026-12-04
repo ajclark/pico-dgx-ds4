@@ -412,7 +412,7 @@ __device__ __forceinline__ void select_bins(const SelectArgs& a, int r, int lo, 
   }
   __syncthreads();
   int* opos = a.out_pos + (size_t)r * a.out_stride;
-  uint16_t* okey = a.out_key + (size_t)r * a.out_stride;
+  uint16_t* okey = a.out_key ? a.out_key + (size_t)r * a.out_stride : nullptr;
   if (K > 0 && info[1] + info[4] <= (uint32_t)cap) {
     // the candidates, in scan order, and the threshold bin's histogram
     uint32_t bin = info[0], above = info[1], nc = 0;
@@ -490,7 +490,7 @@ __device__ __forceinline__ void select_bins(const SelectArgs& a, int r, int lo, 
       uint32_t k = ckey[i];
       if (k > theta || (k == theta && tie++ < need)) {
         opos[o] = scan_pos(a, r, cidx[i], lo);
-        okey[o] = (uint16_t)k;
+        if (okey) okey[o] = (uint16_t)k;
         ++o;
       }
     }
@@ -524,7 +524,7 @@ __device__ __forceinline__ void select_bins(const SelectArgs& a, int r, int lo, 
         bool take = k[j] > theta || (k[j] == theta && tie++ < need);
         if (take) {
           opos[o] = scan_pos(a, r, i0 + j, lo);
-          okey[o] = (uint16_t)k[j];
+          if (okey) okey[o] = (uint16_t)k[j];
           ++o;
         }
       }
@@ -534,7 +534,7 @@ __device__ __forceinline__ void select_bins(const SelectArgs& a, int r, int lo, 
   }
   for (int i = K + tid; i < a.kmax; i += kSelThreads) {
     opos[i] = -1;
-    okey[i] = 0;
+    if (okey) okey[i] = 0;
   }
 }
 
@@ -715,6 +715,38 @@ __global__ void __launch_bounds__(kSelThreads) index_dense_kernel(IndexDenseArgs
     if (kSlots) sslot[tid] = s.slot[tid];
   }
   __syncthreads();
+  // Wave 10B: bit-exact short-context fast-path — when every row in the launch has <= kmax valid compressed
+  // positions and callers do not request sort keys (out_key == nullptr), every valid position [0..slen[r]-1]
+  // is selected in ascending order with zero scoring/histograms/barrier. Dynamic on device pos[], graph-safe.
+  if (!a.top.out_key && (!pool || !a.pool.out_key)) {
+    int max_slen = 0;
+#pragma unroll
+    for (int r = 0; r < kRows; ++r)
+      if (r < R) max_slen = max(max_slen, slen[r]);
+    if (max_slen <= a.top.kmax) {
+      if ((int)blockIdx.x < R) {
+        const int r = blockIdx.x;
+        const int nr = slen[r];
+        int* opos = a.top.out_pos + (size_t)r * a.top.out_stride;
+        const int* rb = s.blocks ? s.blocks + (size_t)r * s.nblocks : nullptr;
+        for (int i = tid; i < a.top.kmax; i += kSelThreads) {
+          if (rb) {
+            const int b = (i >> 3) < s.nblocks ? rb[i >> 3] : -1;
+            const int p = b >= 0 ? b * 8 + (i & 7) : -1;
+            opos[i] = (p >= 0 && p < nr) ? p : -1;
+          } else {
+            opos[i] = i < nr ? i : -1;
+          }
+        }
+        if (pool) {
+          const int nb = (nr + 7) >> 3;
+          int* ppos = a.pool.out_pos + (size_t)r * a.pool.out_stride;
+          for (int i = tid; i < a.pool.kmax; i += kSelThreads) ppos[i] = i < nb ? i : -1;
+        }
+      }
+      return;
+    }
+  }
   auto last_of = [&](int r) {  // the last row of row r's session
     if (kSlots)
       while (r + 1 < R && sslot[r + 1] == sslot[r]) ++r;

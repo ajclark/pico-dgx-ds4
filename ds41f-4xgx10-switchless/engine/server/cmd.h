@@ -50,7 +50,7 @@ void apply_state(model::Model& m, const StateOp& o);
 // What rank 0 tells every rank to do next (Ring::allgather_host on the bootstrap sockets, ~0.1-2 ms:
 // once per request or chunk, never per decode step).
 constexpr int kMaxStop = 32;
-constexpr int kMaxSnaps = 8;
+constexpr int kMaxSnaps = 16;
 constexpr int kMaxOps = 12;
 enum : int32_t {
   kCmdStop = 0,     // leave the command loop
@@ -68,6 +68,7 @@ enum : int32_t {
   // vision (docs/vision.md): n image spans for the prefill chunks that follow (Model::set_images; n = 0 clears
   // them); their bounds (int32 lo[n], hi[n]) and rows (bf16 [rows][5120]) follow as payloads
   kCmdImages = 21,
+  kCmdBatchPrefill = 22,  // Wave 7B-1: packed multi-session prefill (Model::prefill_batch)
 };
 enum : uint32_t { kPfSample = 1, kPfCed = 2 };  // kPfCed: a CED chunk (Model::prefill's ced, docs/ced.md)
 struct Cmd {
@@ -202,7 +203,12 @@ struct BatchEntry {
   model::Sampling sp{};
   double spec_tok = 1, spec_ms = 0;  // kCmdSpecBatch: the entry's drafts' rate (SpecRate) to start from
 };
-constexpr uint32_t kCtlPause = 1u << 31;
+constexpr uint64_t kCtlPauseHi = 1ull << 63;
+inline bool ctl_any(const model::SampleOut& o) { return (o.ctl | o.ctl_hi) != 0; }
+inline bool ctl_slot(const model::SampleOut& o, int slot) {
+  return slot < 64 ? ((o.ctl & (1ull << slot)) != 0) : ((o.ctl_hi & (1ull << (slot - 64))) != 0);
+}
+inline bool ctl_pause(const model::SampleOut& o) { return (o.ctl_hi & kCtlPauseHi) != 0; }
 enum : uint32_t { kBatchSolo = 1 };  // kCmdBatch's flags
 struct BatchEnd {
   int sampled = 0;  // tokens sampled: tok_1 .. tok_sampled
@@ -223,6 +229,8 @@ std::vector<BatchEnd> batch_loop(model::Model& m, const Cmd& c, const std::vecto
 std::vector<float> batch_tf_loop(model::Model& m, const Cmd& c, const std::vector<BatchEntry>& e,
                                  const std::vector<std::vector<int32_t>>& tokens, Watchdog& wd, const OnBatch& on,
                                  model::Sink* sink = nullptr);
+void batch_prefill_packed(model::Model& m, const Cmd& c, const std::vector<BatchEntry>& e,
+                          const std::vector<std::vector<int32_t>>& tokens, Watchdog& wd, const OnBatch& on);
 // kCmdBatchTf's payloads after bcast: the entries (c.n of them), then every entry's e[k].max_new tokens in entry
 // order; rank 0 sends them, the others receive them.
 void bcast_tf(comm::Ring& ring, const Cmd& c, std::vector<BatchEntry>& e, std::vector<std::vector<int32_t>>& tokens,

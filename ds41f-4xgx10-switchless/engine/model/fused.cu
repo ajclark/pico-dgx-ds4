@@ -4,6 +4,7 @@
 // contributions in place, in rank order, exactly as the standalone collective plus the kernels it
 // replaces would.
 #include <algorithm>
+#include <cstdlib>
 #include <type_traits>
 
 #include "attn/launch.h"
@@ -425,6 +426,320 @@ void launch_allreduce_hc(const comm::DevChannel& ch, const void* part, int R, co
 }
 
 }  // namespace
+
+template <bool kInF32, bool kBf16Wire>
+__global__ void __launch_bounds__(1024)
+    k_allreduce_bulk_hc(comm::DevChannel ch, const uint8_t* __restrict__ part, size_t nbytes, uint32_t chunk,
+                        const uint16_t* __restrict__ res, const float* __restrict__ post,
+                        const float* __restrict__ comb, const float* __restrict__ pre,
+                        uint16_t* __restrict__ stream, uint16_t* __restrict__ yraw, uint16_t* __restrict__ sub) {
+  constexpr bool kWireBf16 = !kInF32 || kBf16Wire;
+  constexpr int N = kWireBf16 ? 8 : 4;
+  using Vec = std::conditional_t<kWireBf16, uint4, uint2>;
+  static_assert(kDim % N == 0, "kDim aligned to bulk vector width");
+  const uint64_t s0 = comm::next_seq(ch);
+  const uint32_t t0 = blockIdx.x * blockDim.x + threadIdx.x, stride = gridDim.x * blockDim.x;
+  const size_t nchunks = (nbytes + chunk - 1) / chunk;
+  auto len = [&](size_t i) { return (uint32_t)(nbytes - i * chunk < chunk ? nbytes - i * chunk : chunk); };
+  auto scatter = [&](size_t i, uint64_t s) {
+    const uint32_t chunks = len(i) / 16;
+    uint4* sb = reinterpret_cast<uint4*>(comm::send_buf(ch, s));
+    if constexpr (kInF32 && kBf16Wire) {
+      const float4* fin = reinterpret_cast<const float4*>(part) + i * (size_t)(chunk / 8);
+      for (uint32_t j = t0; j < chunks; j += stride) {
+        const float4 a = fin[2 * j], b = fin[2 * j + 1];
+        const __nv_bfloat162 b0 = __floats2bfloat162_rn(a.x, a.y);
+        const __nv_bfloat162 b1 = __floats2bfloat162_rn(a.z, a.w);
+        const __nv_bfloat162 b2 = __floats2bfloat162_rn(b.x, b.y);
+        const __nv_bfloat162 b3 = __floats2bfloat162_rn(b.z, b.w);
+        sb[j] = make_uint4(*(const uint32_t*)&b0, *(const uint32_t*)&b1, *(const uint32_t*)&b2, *(const uint32_t*)&b3);
+      }
+    } else {
+      const uint4* cin = reinterpret_cast<const uint4*>(part) + i * (size_t)(chunk / 16);
+      for (uint32_t j = t0; j < chunks; j += stride) sb[j] = cin[j];
+    }
+    comm::post_grid(ch, s, len(i), comm::kOpReduceScatter);
+  };
+  auto reduce = [&](size_t i, uint64_t s) {
+    const uint32_t qchunks = len(i) / 64;
+    comm::wait_all(ch, s);
+    const size_t qoff = (size_t)ch.rank * qchunks * 16;
+    if constexpr (kWireBf16) {
+      uint4* red = reinterpret_cast<uint4*>(comm::send_buf(ch, s + 1));
+      for (uint32_t j = t0; j < qchunks; j += stride) {
+        float f[8];
+        comm::sum8_bf16(ch, s, qoff + (size_t)j * 16, f);
+        uint32_t w[4];
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+          const __nv_bfloat162 b = __floats2bfloat162_rn(f[2 * m], f[2 * m + 1]);
+          w[m] = *(const uint32_t*)&b;
+        }
+        red[j] = make_uint4(w[0], w[1], w[2], w[3]);
+      }
+      comm::post_grid(ch, s + 1, len(i) / 4);
+    } else {
+      uint2* red = reinterpret_cast<uint2*>(comm::send_buf(ch, s + 1));
+      for (uint32_t j = t0; j < qchunks; j += stride) {
+        const float4 a = comm::sum4_f32(ch, s, qoff + (size_t)j * 16);
+        const __nv_bfloat16 b[4] = {__float2bfloat16_rn(a.x), __float2bfloat16_rn(a.y), __float2bfloat16_rn(a.z),
+                                    __float2bfloat16_rn(a.w)};
+        red[j] = *(const uint2*)b;
+      }
+      comm::post_grid(ch, s + 1, len(i) / 8);
+    }
+  };
+  auto gather = [&](size_t i, uint64_t s) {
+    const uint32_t qchunks = len(i) / 64;
+    const size_t elem_base = i * (size_t)(kWireBf16 ? (chunk / 2) : (chunk / 4));
+    for (int k = 0; k < kRanks; ++k) {
+      const uint8_t* p = comm::src(ch, s + 1, k);
+      for (uint32_t j = t0; j < qchunks; j += stride) {
+        Vec sv;
+        if constexpr (kWireBf16) sv = comm::ld_cv16(p + (size_t)j * 16);
+        else sv = __ldcv(reinterpret_cast<const uint2*>(p) + j);
+        const size_t elem = elem_base + ((size_t)k * qchunks + j) * N;
+        const int r = (int)(elem / kDim), d0 = (int)(elem % kDim);
+        if (sub) *reinterpret_cast<Vec*>(sub + (size_t)r * kDim + d0) = sv;
+        Vec xin[kHc];
+#pragma unroll
+        for (int c = 0; c < kHc; ++c)
+          xin[c] = *reinterpret_cast<const Vec*>(res + (size_t)r * kHcDim + (size_t)c * kDim + d0);
+        float po[kHc], pr[kHc], cb[kHc * kHc];
+#pragma unroll
+        for (int c = 0; c < kHc; ++c) po[c] = post[r * kHc + c], pr[c] = yraw ? pre[r * kHc + c] : 0.f;
+#pragma unroll
+        for (int c = 0; c < kHc * kHc; ++c) cb[c] = comb[r * kHc * kHc + c];
+        float y[kHc][N];
+#pragma unroll
+        for (int m = 0; m < N; ++m) {
+          const float vm = bf2f(reinterpret_cast<const uint16_t*>(&sv)[m]);
+          float x[kHc];
+#pragma unroll
+          for (int c = 0; c < kHc; ++c) x[c] = bf2f(reinterpret_cast<const uint16_t*>(&xin[c])[m]);
+#pragma unroll
+          for (int c = 0; c < kHc; ++c) {
+            float a = __fadd_rn(__fmul_rn(cb[c], x[0]), __fmul_rn(cb[4 + c], x[1]));
+            a = __fadd_rn(a, __fmul_rn(cb[8 + c], x[2]));
+            a = __fadd_rn(a, __fmul_rn(cb[12 + c], x[3]));
+            y[c][m] = bf2f(f2bf(__fadd_rn(__fmul_rn(po[c], vm), a)));
+          }
+        }
+        uint16_t* so = stream + (size_t)r * kHcDim;
+#pragma unroll
+        for (int c = 0; c < kHc; ++c) *reinterpret_cast<Vec*>(so + (size_t)c * kDim + d0) = pack_bf16<N>(y[c]);
+        if (yraw) {
+          float a[N];
+#pragma unroll
+          for (int m = 0; m < N; ++m) {
+            float q = __fadd_rn(__fmul_rn(pr[0], y[0][m]), __fmul_rn(pr[1], y[1][m]));
+            q = __fadd_rn(q, __fmul_rn(pr[2], y[2][m]));
+            a[m] = __fadd_rn(q, __fmul_rn(pr[3], y[3][m]));
+          }
+          *reinterpret_cast<Vec*>(yraw + (size_t)r * kDim + d0) = pack_bf16<N>(a);
+        }
+      }
+    }
+  };
+  scatter(0, s0);
+  reduce(0, s0);
+  for (size_t i = 0; i < nchunks; ++i) {
+    const uint64_t s = s0 + 2 * i;
+    comm::wait_all(ch, s + 1);
+    if (i + 1 < nchunks) scatter(i + 1, s + 2);
+    gather(i, s);
+    if (i + 1 < nchunks) reduce(i + 1, s + 2);
+  }
+  comm::finish_grid(ch, s0 + 2 * nchunks - 1);
+}
+
+void allreduce_bulk_hc(const comm::DevChannel& ch, const void* part, bool f32, bool bf16_wire, int R, const bf16* res,
+                       const float* post, const float* comb, const float* pre, bf16* stream, bf16* yraw, bf16* sub,
+                       cudaStream_t s) {
+  static const int blocks = [] {
+    int b = getenv("DSGB10_WIDE_AR_BLOCKS") ? atoi(getenv("DSGB10_WIDE_AR_BLOCKS")) : 32;
+    return b < 1 ? 1 : b > 48 ? 48 : b;
+  }();
+  const bool wire_bf16 = !f32 || bf16_wire;
+  const size_t nbytes = (size_t)R * kDim * (wire_bf16 ? 2 : 4);
+  const uint32_t chunk = wire_bf16 ? (ch.cap & ~63u) : (ch.cap & ~127u);
+  const uint8_t* p = static_cast<const uint8_t*>(part);
+  const uint16_t* r = reinterpret_cast<const uint16_t*>(res);
+  uint16_t* st_o = reinterpret_cast<uint16_t*>(stream);
+  uint16_t* yr_o = reinterpret_cast<uint16_t*>(yraw);
+  uint16_t* sb_o = reinterpret_cast<uint16_t*>(sub);
+  if (!f32)
+    k_allreduce_bulk_hc<false, true><<<blocks, 1024, 0, s>>>(ch, p, nbytes, chunk, r, post, comb, pre, st_o, yr_o, sb_o);
+  else if (bf16_wire)
+    k_allreduce_bulk_hc<true, true><<<blocks, 1024, 0, s>>>(ch, p, nbytes, chunk, r, post, comb, pre, st_o, yr_o, sb_o);
+  else
+    k_allreduce_bulk_hc<true, false><<<blocks, 1024, 0, s>>>(ch, p, nbytes, chunk, r, post, comb, pre, st_o, yr_o, sb_o);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+template <bool kInF32, bool kBf16Wire>
+__global__ void __launch_bounds__(1024)
+    k_allreduce_bulk_hc_strip(comm::DevChannel ch, const uint8_t* __restrict__ part, size_t nbytes, uint32_t chunk,
+                              int col0, int cols, int part_stride, int part_col0, const uint16_t* __restrict__ res,
+                              const float* __restrict__ post, const float* __restrict__ comb,
+                              const float* __restrict__ pre, uint16_t* __restrict__ stream,
+                              uint16_t* __restrict__ yraw, uint16_t* __restrict__ sub) {
+  constexpr bool kWireBf16 = !kInF32 || kBf16Wire;
+  constexpr int N = kWireBf16 ? 8 : 4;
+  using Vec = std::conditional_t<kWireBf16, uint4, uint2>;
+  const uint64_t s0 = comm::next_seq(ch);
+  const uint32_t t0 = blockIdx.x * blockDim.x + threadIdx.x, stride = gridDim.x * blockDim.x;
+  const size_t nchunks = (nbytes + chunk - 1) / chunk;
+  auto len = [&](size_t i) { return (uint32_t)(nbytes - i * chunk < chunk ? nbytes - i * chunk : chunk); };
+  auto scatter = [&](size_t i, uint64_t s) {
+    const uint32_t chunks = len(i) / 16;
+    const size_t elem_base = i * (size_t)(kWireBf16 ? (chunk / 2) : (chunk / 4));
+    uint4* sb = reinterpret_cast<uint4*>(comm::send_buf(ch, s));
+    if constexpr (kInF32 && kBf16Wire) {
+      const float4* fin = reinterpret_cast<const float4*>(part);
+      for (uint32_t j = t0; j < chunks; j += stride) {
+        const size_t elem = elem_base + (size_t)j * 8;
+        const int r = (int)(elem / cols), d_rel = (int)(elem % cols);
+        const size_t idx4 = ((size_t)r * part_stride + part_col0 + d_rel) >> 2;
+        const float4 a = fin[idx4], b = fin[idx4 + 1];
+        const __nv_bfloat162 b0 = __floats2bfloat162_rn(a.x, a.y);
+        const __nv_bfloat162 b1 = __floats2bfloat162_rn(a.z, a.w);
+        const __nv_bfloat162 b2 = __floats2bfloat162_rn(b.x, b.y);
+        const __nv_bfloat162 b3 = __floats2bfloat162_rn(b.z, b.w);
+        sb[j] = make_uint4(*(const uint32_t*)&b0, *(const uint32_t*)&b1, *(const uint32_t*)&b2, *(const uint32_t*)&b3);
+      }
+    } else {
+      constexpr int kElemBytes = kInF32 ? 4 : 2;
+      for (uint32_t j = t0; j < chunks; j += stride) {
+        const size_t elem = elem_base + (size_t)j * N;
+        const int r = (int)(elem / cols), d_rel = (int)(elem % cols);
+        const size_t off = ((size_t)r * part_stride + part_col0 + d_rel) * kElemBytes;
+        sb[j] = *reinterpret_cast<const uint4*>(part + off);
+      }
+    }
+    comm::post_grid(ch, s, len(i), comm::kOpReduceScatter);
+  };
+  auto reduce = [&](size_t i, uint64_t s) {
+    const uint32_t qchunks = len(i) / 64;
+    comm::wait_all(ch, s);
+    const size_t qoff = (size_t)ch.rank * qchunks * 16;
+    if constexpr (kWireBf16) {
+      uint4* red = reinterpret_cast<uint4*>(comm::send_buf(ch, s + 1));
+      for (uint32_t j = t0; j < qchunks; j += stride) {
+        float f[8];
+        comm::sum8_bf16(ch, s, qoff + (size_t)j * 16, f);
+        uint32_t w[4];
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+          const __nv_bfloat162 b = __floats2bfloat162_rn(f[2 * m], f[2 * m + 1]);
+          w[m] = *(const uint32_t*)&b;
+        }
+        red[j] = make_uint4(w[0], w[1], w[2], w[3]);
+      }
+      comm::post_grid(ch, s + 1, len(i) / 4);
+    } else {
+      uint2* red = reinterpret_cast<uint2*>(comm::send_buf(ch, s + 1));
+      for (uint32_t j = t0; j < qchunks; j += stride) {
+        const float4 a = comm::sum4_f32(ch, s, qoff + (size_t)j * 16);
+        const __nv_bfloat16 b[4] = {__float2bfloat16_rn(a.x), __float2bfloat16_rn(a.y), __float2bfloat16_rn(a.z),
+                                    __float2bfloat16_rn(a.w)};
+        red[j] = *(const uint2*)b;
+      }
+      comm::post_grid(ch, s + 1, len(i) / 8);
+    }
+  };
+  auto gather = [&](size_t i, uint64_t s) {
+    const uint32_t qchunks = len(i) / 64;
+    const size_t elem_base = i * (size_t)(kWireBf16 ? (chunk / 2) : (chunk / 4));
+    for (int k = 0; k < kRanks; ++k) {
+      const uint8_t* p = comm::src(ch, s + 1, k);
+      for (uint32_t j = t0; j < qchunks; j += stride) {
+        Vec sv;
+        if constexpr (kWireBf16) sv = comm::ld_cv16(p + (size_t)j * 16);
+        else sv = __ldcv(reinterpret_cast<const uint2*>(p) + j);
+        const size_t elem = elem_base + ((size_t)k * qchunks + j) * N;
+        const int r = (int)(elem / cols), d0 = col0 + (int)(elem % cols);
+        if (sub) *reinterpret_cast<Vec*>(sub + (size_t)r * kDim + d0) = sv;
+        Vec xin[kHc];
+#pragma unroll
+        for (int c = 0; c < kHc; ++c)
+          xin[c] = *reinterpret_cast<const Vec*>(res + (size_t)r * kHcDim + (size_t)c * kDim + d0);
+        float po[kHc], pr[kHc], cb[kHc * kHc];
+#pragma unroll
+        for (int c = 0; c < kHc; ++c) po[c] = post[r * kHc + c], pr[c] = yraw ? pre[r * kHc + c] : 0.f;
+#pragma unroll
+        for (int c = 0; c < kHc * kHc; ++c) cb[c] = comb[r * kHc * kHc + c];
+        float y[kHc][N];
+#pragma unroll
+        for (int m = 0; m < N; ++m) {
+          const float vm = bf2f(reinterpret_cast<const uint16_t*>(&sv)[m]);
+          float x[kHc];
+#pragma unroll
+          for (int c = 0; c < kHc; ++c) x[c] = bf2f(reinterpret_cast<const uint16_t*>(&xin[c])[m]);
+#pragma unroll
+          for (int c = 0; c < kHc; ++c) {
+            float a = __fadd_rn(__fmul_rn(cb[c], x[0]), __fmul_rn(cb[4 + c], x[1]));
+            a = __fadd_rn(a, __fmul_rn(cb[8 + c], x[2]));
+            a = __fadd_rn(a, __fmul_rn(cb[12 + c], x[3]));
+            y[c][m] = bf2f(f2bf(__fadd_rn(__fmul_rn(po[c], vm), a)));
+          }
+        }
+        uint16_t* so = stream + (size_t)r * kHcDim;
+#pragma unroll
+        for (int c = 0; c < kHc; ++c) *reinterpret_cast<Vec*>(so + (size_t)c * kDim + d0) = pack_bf16<N>(y[c]);
+        if (yraw) {
+          float a[N];
+#pragma unroll
+          for (int m = 0; m < N; ++m) {
+            float q = __fadd_rn(__fmul_rn(pr[0], y[0][m]), __fmul_rn(pr[1], y[1][m]));
+            q = __fadd_rn(q, __fmul_rn(pr[2], y[2][m]));
+            a[m] = __fadd_rn(q, __fmul_rn(pr[3], y[3][m]));
+          }
+          *reinterpret_cast<Vec*>(yraw + (size_t)r * kDim + d0) = pack_bf16<N>(a);
+        }
+      }
+    }
+  };
+  scatter(0, s0);
+  reduce(0, s0);
+  for (size_t i = 0; i < nchunks; ++i) {
+    const uint64_t s = s0 + 2 * i;
+    comm::wait_all(ch, s + 1);
+    if (i + 1 < nchunks) scatter(i + 1, s + 2);
+    gather(i, s);
+    if (i + 1 < nchunks) reduce(i + 1, s + 2);
+  }
+  comm::finish_grid(ch, s0 + 2 * nchunks - 1);
+}
+
+void allreduce_bulk_hc_strip(const comm::DevChannel& ch, const void* part, bool f32, bool bf16_wire, int R, int col0,
+                             int cols, int part_stride, const bf16* res, const float* post, const float* comb,
+                             const float* pre, bf16* stream, bf16* yraw, bf16* sub, int blocks, cudaStream_t s) {
+  if (col0 < 0 || cols < 128 || (cols & 127) || col0 + cols > kDim)
+    die("allreduce_bulk_hc_strip: bad strip col0=%d cols=%d", col0, cols);
+  const int b = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;
+  const bool wire_bf16 = !f32 || bf16_wire;
+  const size_t nbytes = (size_t)R * cols * (wire_bf16 ? 2 : 4);
+  if (nbytes % (wire_bf16 ? 64 : 128))
+    die("allreduce_bulk_hc_strip: unaligned nbytes=%zu (R=%d cols=%d)", nbytes, R, cols);
+  const uint32_t chunk = wire_bf16 ? (ch.cap & ~63u) : (ch.cap & ~127u);
+  const int part_col0 = (part_stride == kDim) ? col0 : 0;
+  const uint8_t* p = static_cast<const uint8_t*>(part);
+  const uint16_t* r = reinterpret_cast<const uint16_t*>(res);
+  uint16_t* st_o = reinterpret_cast<uint16_t*>(stream);
+  uint16_t* yr_o = reinterpret_cast<uint16_t*>(yraw);
+  uint16_t* sb_o = reinterpret_cast<uint16_t*>(sub);
+  if (!f32)
+    k_allreduce_bulk_hc_strip<false, true><<<b, 1024, 0, s>>>(ch, p, nbytes, chunk, col0, cols, part_stride, part_col0,
+                                                              r, post, comb, pre, st_o, yr_o, sb_o);
+  else if (bf16_wire)
+    k_allreduce_bulk_hc_strip<true, true><<<b, 1024, 0, s>>>(ch, p, nbytes, chunk, col0, cols, part_stride, part_col0,
+                                                             r, post, comb, pre, st_o, yr_o, sb_o);
+  else
+    k_allreduce_bulk_hc_strip<true, false><<<b, 1024, 0, s>>>(ch, p, nbytes, chunk, col0, cols, part_stride, part_col0,
+                                                              r, post, comb, pre, st_o, yr_o, sb_o);
+  CUDA_CHECK(cudaGetLastError());
+}
 
 void allreduce_hc(const comm::DevChannel& ch, const void* part, bool f32, int R, const bf16* res, const float* post,
                   const float* comb, const float* pre, bf16* stream, bf16* yraw, bf16* sub, cudaStream_t s) {

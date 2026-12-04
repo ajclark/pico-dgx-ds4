@@ -313,6 +313,42 @@ fn decode_dsml_to_arguments(args: &[(String, String, String)]) -> String {
     format!("{{{}}}", parts.join(", "))
 }
 
+/// Hardened JSON arguments builder for live API streaming/non-streaming tool calls: guarantees valid JSON
+/// even when the model emits `string="false"` with a bare string, Python literals (`True`/`False`/`None`),
+/// or nested DSML syntax leakage (`{"k" string="false">v}`).
+fn decode_dsml_to_arguments_safe(args: &[(String, String, String)]) -> String {
+    let parts: Vec<String> = args
+        .iter()
+        .map(|(k, v, is_str)| {
+            let value = if is_str == "true" {
+                to_json(&Value::String(v.clone()))
+            } else {
+                let t = v.trim();
+                if serde_json::from_str::<Value>(t).is_ok() {
+                    t.to_string()
+                } else if t == "True" {
+                    "true".to_string()
+                } else if t == "False" {
+                    "false".to_string()
+                } else if t == "None" || t.is_empty() {
+                    "null".to_string()
+                } else {
+                    let repaired = t
+                        .replace("\" string=\"false\">", "\": ")
+                        .replace("\" string=\"true\">", "\": ");
+                    if serde_json::from_str::<Value>(&repaired).is_ok() {
+                        repaired
+                    } else {
+                        to_json(&Value::String(v.clone()))
+                    }
+                }
+            };
+            format!("{}: {}", to_json(&Value::String(k.clone())), value)
+        })
+        .collect();
+    format!("{{{}}}", parts.join(", "))
+}
+
 // ------------------------------------------------------------------ preprocessing
 
 /// encoding.py merge_tool_messages. Under 1017 a tool message's content blocks are its result when
@@ -1122,6 +1158,77 @@ pub fn parse_message_from_completion_text(text: &str, mode: ThinkingMode, enc: E
 
 // ------------------------------------------------------------------ streaming parser
 
+/// Lenient tool name matcher for live `StreamParser`: allows optional whitespace after `">` (including 0-arg calls without `\n`).
+fn match_tool_name_lenient(s: &str) -> Option<String> {
+    if let Some(n) = match_tool_name(s) {
+        return Some(n);
+    }
+    let t = s.trim_start_matches(py_isspace);
+    let rest = t.strip_prefix("name=\"")?;
+    let mut from = 0;
+    while let Some(p) = rest[from..].find("\">") {
+        let end = from + p + 2;
+        if rest[end..].chars().all(py_isspace) {
+            return Some(rest[..from + p].to_string());
+        }
+        from += p + 1;
+    }
+    None
+}
+
+/// Lenient parameter matcher for live `StreamParser`: tolerates extra whitespace around attributes and optional `string="..."`.
+fn match_param_lenient(s: &str) -> Option<(String, String, String)> {
+    if let Some(p) = match_param(s) {
+        return Some(p);
+    }
+    let t = s.trim_start_matches(py_isspace);
+    let rest = t.strip_prefix("name=\"")?;
+    let name_end = rest.find('"')?;
+    let pname = rest[..name_end].to_string();
+    let after_name = rest[name_end + 1..].trim_start_matches(py_isspace);
+    let (flag, after_gt) = if let Some(srest) = after_name.strip_prefix("string=\"") {
+        let f_end = srest.find('"')?;
+        let flag = srest[..f_end].trim();
+        let flag_norm = if flag == "true" { "true" } else { "false" };
+        let after_q = srest[f_end + 1..].trim_start_matches(py_isspace);
+        (flag_norm.to_string(), after_q.strip_prefix('>')?)
+    } else {
+        ("auto".to_string(), after_name.strip_prefix('>')?)
+    };
+    let trimmed_end = after_gt.trim_end_matches(py_isspace);
+    let val = trimmed_end.strip_suffix('<')?;
+    Some((pname, flag, val.to_string()))
+}
+
+/// Text between a closing tag's `>` and the next tag: `>` followed only by whitespace.
+fn gap_is_gt_ws(gap: &str) -> bool {
+    let mut chars = gap.chars();
+    matches!(chars.next(), Some('>')) && chars.all(py_isspace)
+}
+
+/// While waiting for the next stop tag, true as long as `gap` can still become `>` + whitespace + one of `stops`.
+fn gap_can_be_gt_ws(gap: &str, stops: &[&str]) -> bool {
+    if gap.is_empty() {
+        return true;
+    }
+    let Some(rest) = gap.strip_prefix('>') else {
+        return false;
+    };
+    let tail = rest.trim_start_matches(py_isspace);
+    tail.is_empty() || stops.iter().any(|s| s.starts_with(tail) || tail.starts_with(s))
+}
+
+/// Optional assistant prefill injected by `tool_choice` (`"required"` or named function in Chat mode).
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub enum ToolPrefill {
+    #[default]
+    None,
+    /// Prompt ended with `\n\n<｜DSML｜ calls>\n`.
+    Calls,
+    /// Prompt ended with `\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name="{name}">\n`.
+    Invoke(String),
+}
+
 /// What the model has said so far, split the way the API reports it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Delta {
@@ -1148,17 +1255,19 @@ enum Phase {
 }
 
 const CALLS_END: &str = "</｜DSML｜ calls>";
+const CALLS_END_ALT: &str = "</｜DSML｜function_calls>";
 const CALL_START: &str = "<｜DSML｜ invoke";
 const CALL_END: &str = "</｜DSML｜ invoke";
 const PARAM_START: &str = "<｜DSML｜ parameter";
 const PARAM_END: &str = "/｜DSML｜ parameter";
 const TC_START: &str = "\n\n<｜DSML｜ calls";
+const TC_START_TAG: &str = "<｜DSML｜ calls";
+const TC_START_ALT: &str = "<｜DSML｜function_calls";
 
 /// Incremental version of parse_message_from_completion_text for streamed output. Feed decoded text
 /// as it arrives: reasoning and content come out as soon as they cannot be the start of a marker,
-/// each tool call once its invoke block has parsed (with the same rules as parse_tool_calls).
-/// Where the reference parser would raise on malformed tool calls, the rest of the output is passed
-/// on as plain content instead.
+/// each tool call once its invoke block has parsed. Tolerates 0/1/2 newlines before `<｜DSML｜ calls>`,
+/// optional whitespace between DSML tags, and guarantees valid JSON in emitted `function.arguments`.
 pub struct StreamParser {
     phase: Phase,
     /// Text not yet consumed. In the tool-call phases it starts at the current invoke (or at the `>`
@@ -1181,22 +1290,51 @@ impl StreamParser {
 
     /// `tools = false`: DSML in the output is plain content (the request offered no tools).
     pub fn with_tools(mode: ThinkingMode, tools: bool) -> Self {
-        StreamParser {
-            tools,
-            phase: if mode == ThinkingMode::Thinking {
-                Phase::Reasoning
-            } else if tools {
-                Phase::Content
-            } else {
-                Phase::Raw
+        Self::with_prefill(mode, tools, ToolPrefill::None)
+    }
+
+    /// Initialise for a request whose prompt may have prefilled a DSML header (`tool_choice`).
+    pub fn with_prefill(mode: ThinkingMode, tools: bool, prefill: ToolPrefill) -> Self {
+        match prefill {
+            ToolPrefill::Calls if mode == ThinkingMode::Chat && tools => StreamParser {
+                tools,
+                phase: Phase::ExpectCall,
+                buf: ">\n".into(),
+                pos: 0,
+                scan: 0,
+                calls: 0,
+                name: String::new(),
+                args: Vec::new(),
+                saw_eos: false,
             },
-            buf: String::new(),
-            pos: 0,
-            scan: 0,
-            calls: 0,
-            name: String::new(),
-            args: Vec::new(),
-            saw_eos: false,
+            ToolPrefill::Invoke(name) if mode == ThinkingMode::Chat && tools => StreamParser {
+                tools,
+                phase: Phase::AfterParam,
+                buf: ">\n".into(),
+                pos: 0,
+                scan: 0,
+                calls: 0,
+                name,
+                args: Vec::new(),
+                saw_eos: false,
+            },
+            _ => StreamParser {
+                tools,
+                phase: if mode == ThinkingMode::Thinking {
+                    Phase::Reasoning
+                } else if tools {
+                    Phase::Content
+                } else {
+                    Phase::Raw
+                },
+                buf: String::new(),
+                pos: 0,
+                scan: 0,
+                calls: 0,
+                name: String::new(),
+                args: Vec::new(),
+                saw_eos: false,
+            },
         }
     }
 
@@ -1224,7 +1362,8 @@ impl StreamParser {
             Phase::ExpectCall | Phase::Name | Phase::Param | Phase::AfterParam => {
                 // Cut off inside the block (max_tokens or a stop): show the unfinished call as text.
                 let raw = self.unparsed(&rest);
-                if !raw.trim().is_empty() && !CALLS_END.starts_with(raw.trim_start_matches(['>', '\n'])) {
+                let trimmed = raw.trim_start_matches(['>', '\n']);
+                if !raw.trim().is_empty() && !CALLS_END.starts_with(trimmed) && !CALLS_END_ALT.starts_with(trimmed) {
                     out.push(Delta::Content(raw));
                 }
             }
@@ -1257,9 +1396,19 @@ impl StreamParser {
         best
     }
 
-    /// _read_until_stop on the buffer from `pos`, for text that is still arriving: the earliest
-    /// stop, or None if none has arrived yet. None of the stop sets here has one stop inside another,
-    /// so an occurrence found now stays the earliest whatever follows.
+    /// Earliest DSML calls opening tag in `s`, returning `(byte_offset, tag_len)`.
+    fn find_tc_start(s: &str) -> Option<(usize, usize)> {
+        let a = s.find(TC_START_TAG).map(|p| (p, TC_START_TAG.len()));
+        let b = s.find(TC_START_ALT).map(|p| (p, TC_START_ALT.len()));
+        match (a, b) {
+            (Some(x), Some(y)) => Some(if x.0 <= y.0 { x } else { y }),
+            (Some(x), None) => Some(x),
+            (None, Some(y)) => Some(y),
+            (None, None) => None,
+        }
+    }
+
+    /// _read_until_stop on the buffer from `pos`, for text that is still arriving.
     fn find_stop(&mut self, stops: &[&'static str]) -> Option<(usize, &'static str)> {
         let from = self.scan.max(self.pos);
         let mut best: Option<(usize, &'static str)> = None;
@@ -1289,17 +1438,6 @@ impl StreamParser {
         self.scan = 0;
     }
 
-    /// Text between the parse position and a stop must be exactly ">\n". While the stop has not
-    /// arrived, false once that can no longer happen.
-    fn gap_can_be_ok(&self, stops: &[&str]) -> bool {
-        let gap = &self.buf[self.pos..];
-        let n = gap.len().min(2);
-        if gap.as_bytes()[..n] != b">\n"[..n] {
-            return false;
-        }
-        n < 2 || stops.iter().any(|s| s.starts_with(&gap[2..]) || gap[2..].starts_with(s))
-    }
-
     fn fail(&mut self, out: &mut Vec<Delta>) {
         let raw = self.unparsed(&self.buf);
         self.buf.clear();
@@ -1310,7 +1448,7 @@ impl StreamParser {
     }
 
     fn emit_call(&mut self, out: &mut Vec<Delta>) {
-        let args = decode_dsml_to_arguments(&self.args);
+        let args = decode_dsml_to_arguments_safe(&self.args);
         out.push(Delta::ToolCall(self.calls, std::mem::take(&mut self.name), args));
         self.args.clear();
         self.calls += 1;
@@ -1349,8 +1487,8 @@ impl StreamParser {
                 }
                 Phase::Content | Phase::Raw => {
                     let eos = self.buf.find(EOS);
-                    let tc = if self.phase == Phase::Content { self.buf.find(TC_START) } else { None };
-                    if let Some(e) = eos.filter(|&e| tc.map_or(true, |t| e < t)) {
+                    let tc = if self.phase == Phase::Content { Self::find_tc_start(&self.buf) } else { None };
+                    if let Some(e) = eos.filter(|&e| tc.map_or(true, |(t, _)| e < t)) {
                         if e > 0 {
                             out.push(Delta::Content(self.buf[..e].to_string()));
                         }
@@ -1359,16 +1497,41 @@ impl StreamParser {
                         self.phase = Phase::Done;
                         return;
                     }
-                    if let Some(t) = tc {
-                        if t > 0 {
-                            out.push(Delta::Content(self.buf[..t].to_string()));
+                    if let Some((t, tag_len)) = tc {
+                        let mut emit_end = t;
+                        for _ in 0..2 {
+                            if emit_end > 0 && self.buf.as_bytes()[emit_end - 1] == b'\n' {
+                                emit_end -= 1;
+                            } else {
+                                break;
+                            }
                         }
-                        self.consume(t + TC_START.len());
+                        if emit_end > 0 {
+                            out.push(Delta::Content(self.buf[..emit_end].to_string()));
+                        }
+                        self.consume(t + tag_len);
                         self.phase = Phase::ExpectCall;
                         continue;
                     }
-                    let markers: &[&str] = if self.phase == Phase::Content { &[EOS, TC_START] } else { &[EOS] };
-                    let keep = if at_end { 0 } else { Self::holdback(&self.buf, markers) };
+                    let mut keep = if at_end {
+                        0
+                    } else if self.phase == Phase::Content {
+                        Self::holdback(&self.buf, &[EOS, TC_START_TAG, TC_START_ALT])
+                    } else {
+                        Self::holdback(&self.buf, &[EOS])
+                    };
+                    if !at_end && self.phase == Phase::Content {
+                        // Also hold back up to 2 trailing `\n` right before any pending tag prefix
+                        let mut n = self.buf.len() - keep;
+                        for _ in 0..2 {
+                            if n > 0 && self.buf.as_bytes()[n - 1] == b'\n' {
+                                n -= 1;
+                                keep += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
                     let n = self.buf.len() - keep;
                     if n > 0 {
                         out.push(Delta::Content(self.buf[..n].to_string()));
@@ -1377,14 +1540,14 @@ impl StreamParser {
                     return;
                 }
                 Phase::ExpectCall => {
-                    let stops = [CALL_START, CALLS_END];
+                    let stops = [CALL_START, CALLS_END, CALLS_END_ALT];
                     match self.find_stop(&stops) {
                         Some((p, s)) => {
-                            if &self.buf[self.pos..p] != ">\n" {
+                            if !gap_is_gt_ws(&self.buf[self.pos..p]) {
                                 self.fail(out);
                                 continue;
                             }
-                            if s == CALLS_END {
+                            if s == CALLS_END || s == CALLS_END_ALT {
                                 self.consume(p + s.len());
                                 self.phase = Phase::AfterCalls;
                             } else {
@@ -1395,7 +1558,7 @@ impl StreamParser {
                             }
                         }
                         None => {
-                            if !self.gap_can_be_ok(&stops) {
+                            if !gap_can_be_gt_ws(&self.buf[self.pos..], &stops) {
                                 self.fail(out);
                                 continue;
                             }
@@ -1405,7 +1568,7 @@ impl StreamParser {
                 }
                 Phase::Name => match self.find_stop(&[PARAM_START, CALL_END]) {
                     Some((p, s)) => {
-                        let Some(name) = match_tool_name(&self.buf[self.pos..p]) else {
+                        let Some(name) = match_tool_name_lenient(&self.buf[self.pos..p]) else {
                             self.fail(out);
                             continue;
                         };
@@ -1424,7 +1587,7 @@ impl StreamParser {
                 },
                 Phase::Param => match self.find_stop(&[PARAM_END]) {
                     Some((p, s)) => {
-                        let Some((pname, flag, value)) = match_param(&self.buf[self.pos..p]) else {
+                        let Some((pname, flag, value)) = match_param_lenient(&self.buf[self.pos..p]) else {
                             self.fail(out);
                             continue;
                         };
@@ -1443,7 +1606,7 @@ impl StreamParser {
                     let stops = [PARAM_START, CALL_END];
                     match self.find_stop(&stops) {
                         Some((p, s)) => {
-                            if &self.buf[self.pos..p] != ">\n" {
+                            if !gap_is_gt_ws(&self.buf[self.pos..p]) {
                                 self.fail(out);
                                 continue;
                             }
@@ -1458,7 +1621,7 @@ impl StreamParser {
                             }
                         }
                         None => {
-                            if !self.gap_can_be_ok(&stops) {
+                            if !gap_can_be_gt_ws(&self.buf[self.pos..], &stops) {
                                 self.fail(out);
                                 continue;
                             }
@@ -1601,5 +1764,36 @@ mod tests {
         assert_eq!(calls, whole.tool_calls);
         assert_eq!(calls[0].1, "{\"path\": \"a.txt\", \"n\": 3}");
         assert!(p.saw_eos);
+    }
+
+    #[test]
+    fn stream_parser_resilient_dsml_and_prefill() {
+        // 0-newline after </think>, extra blank lines, 0-arg without newline, Python True, nested DSML repair
+        let text = "Think.</think><｜DSML｜ calls>\n\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"flag\" string=\"false\">True</｜DSML｜ parameter>\n\n<｜DSML｜ parameter name=\"budget\" string=\"false\">{\"min\" string=\"false\">10, \"max\" string=\"false\">20}</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"ping\"></｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>";
+        let mut p = StreamParser::new(ThinkingMode::Thinking);
+        let mut out = Vec::new();
+        for ch in text.chars() {
+            p.push(&ch.to_string(), &mut out);
+        }
+        p.finish(&mut out);
+        let calls: Vec<(String, String)> = out.iter().filter_map(|d| match d {
+            Delta::ToolCall(_, n, a) => Some((n.clone(), a.clone())),
+            _ => None,
+        }).collect();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "get_weather");
+        let a0: Value = serde_json::from_str(&calls[0].1).unwrap();
+        assert_eq!(a0, json!({"flag": true, "budget": {"min": 10, "max": 20}}));
+        assert_eq!(calls[1], ("ping".into(), "{}".into()));
+
+        // Prefilled named tool invocation (Chat mode forced tool_choice)
+        let mut p2 = StreamParser::with_prefill(ThinkingMode::Chat, true, ToolPrefill::Invoke("get_stock_price".into()));
+        let mut out2 = Vec::new();
+        let tail = "<｜DSML｜ parameter name=\"ticker\" string=\"true\">AAPL</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>";
+        for ch in tail.chars().collect::<Vec<_>>().chunks(2) {
+            p2.push(&ch.iter().collect::<String>(), &mut out2);
+        }
+        p2.finish(&mut out2);
+        assert_eq!(out2, vec![Delta::ToolCall(0, "get_stock_price".into(), "{\"ticker\": \"AAPL\"}".into())]);
     }
 }
