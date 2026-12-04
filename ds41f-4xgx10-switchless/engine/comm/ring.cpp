@@ -460,6 +460,8 @@ Ring::Ring(const Options& o) : impl_(new Impl) {
     I.rs_bal = o.rs_bal >= 0 ? o.rs_bal : (b ? atoi(b) : 0);
     const char* cs = std::getenv("DSGB10_COMM_STATS");
     I.stats_s = o.stats_s >= 0 ? o.stats_s : (cs ? atoi(cs) : 0);
+    if (const char* pc = std::getenv("DSGB10_PROXY_CPU"); pc && *pc)
+      I.opt.proxy_cpu = atoi(pc);
   }
   if (net || o.rank < 0) I.F = &fleet(o.fleet);
   if (o.rank >= kRanks) die("comm: rank %d, but the ring has %d", o.rank, kRanks);
