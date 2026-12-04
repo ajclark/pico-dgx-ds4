@@ -1,0 +1,3 @@
+turn 1         6.61 s  prompt=5926 cached=0  'A red square is positioned in the center of a colorful gradient background.'
+turn 2         1.72 s  prompt=5949 cached=0  "The background's top-left corner is dark blue."
+turn 2 again   1.21 s  prompt=5949 cached=0  "The background's top-left corner is dark blue."

@@ -615,6 +615,7 @@ def main():
     ap.add_argument("--anchor-wd", type=float, default=5e-3)
     ap.add_argument("--eval-every", type=int, default=150)
     ap.add_argument("--ddp", action="store_true")
+    ap.add_argument("--exact-only", action="store_true", help="Select best step & alpha strictly by exact_len (for 100% lossless serving)")
     a = ap.parse_args()
 
     rank = 0
@@ -769,7 +770,7 @@ def main():
         if rank == 0 and (step % a.eval_every == 0 or step == a.steps):
             te = time.perf_counter()
             vr = evaluate_val(model, val_packs, device)
-            score = vr["relax_len"] + 0.5 * vr["exact_len"]
+            score = (vr["exact_len"] if a.exact_only else (vr["relax_len"] + 0.5 * vr["exact_len"]))
             tag = ""
             if score > best_trained_score:
                 best_trained_score = score
@@ -785,12 +786,12 @@ def main():
         print(f"\n=== [{a.mode}] ALPHA-BLEND SWEEP (best_step={best_trained_step}) ===", flush=True)
         trained_gpu = {k: v.to(device) for k, v in best_trained_state.items()}
         best_alpha = 0.0
-        best_alpha_score = v0["relax_len"] + 0.5 * v0["exact_len"]
+        best_alpha_score = (v0["exact_len"] if a.exact_only else (v0["relax_len"] + 0.5 * v0["exact_len"]))
         alpha_results = {"0.0": v0}
         for alpha in [0.15, 0.30, 0.50, 0.75, 1.0]:
             model.set_alpha_blend(trained_gpu, alpha)
             va = evaluate_val(model, val_packs, device)
-            sc = va["relax_len"] + 0.5 * va["exact_len"]
+            sc = (va["exact_len"] if a.exact_only else (va["relax_len"] + 0.5 * va["exact_len"]))
             alpha_results[str(alpha)] = va
             print(f"  [{a.mode}] alpha={alpha:.2f}: KL={va['kl']:.4f} | EXACT={va['exact_len']:.4f} ({va['exact_len']-v0['exact_len']:+.4f}) "
                   f"| RELAX={va['relax_len']:.4f} ({va['relax_len']-v0['relax_len']:+.4f}) | prose={va['by_cat'].get('prose')}", flush=True)
