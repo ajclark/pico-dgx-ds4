@@ -31,5 +31,21 @@ No model weights are included.
 
 ## This fork (pico-dgx-ds4)
 
-Fork of blaesus/dsgx10 by Andy Shu (MIT). Changes by Patrick Moorhead.
+Fork of blaesus/dsgx10 by Andy Shu (MIT). Changes by Patrick Moorhead (`Picom-code/pico-dgx-ds4`).
 The upstream LICENSE is unchanged and covers the changes too. The changes are listed in CHANGES.md.
+
+## Upstream optimizations imported from `bonellisystems/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark`
+
+Includes MIT-licensed engine optimizations, hardened `dsfront` OpenAI API / collision-free vision
+prefix caching, ConnectX-7 hardware ASIC hairpin kit (`networking/`), and 4-Spark DSpark
+self-distillation & `cfmlp` training scripts (`training/`) by Michael De Blok / Bonelli Systems
+(`bonellisystems/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark@c870ce4`).
+
+## Additional lossless patches & tooling (`ajclark/pico-dgx-ds4`)
+
+Changes by Allan Clark (`ajclark/pico-dgx-ds4`), under the same MIT License:
+- Float32 Gumbel `+inf` sampling fix in `sample.cu` and `dspark.cu` (upstream PR #40 / Issue #8)
+- `DSGB10_WIDE_BF16RS` defaulted to `0` (strictly lossless FP32 reduce-scatter) and `0.0000 nats` KL audit
+- Per-rank `NEXT_DEV`/`PREV_DEV` + `DSGB10_RING_DIRECT=3` support and like-port ConnectX-7 hairpin tooling
+- Cortex-A725 CPU pinning (`DSGB10_PROXY_CPU`, `DSGB10_ENGRAM_CPU`), `EFFORT_LEVELS` parity, `DSGB10_KEY_FILE=none`
+- `--exact-only` objective for lossless DSpark self-distillation, lossless launcher scripts, and paired 4× DGX Spark benchmarks

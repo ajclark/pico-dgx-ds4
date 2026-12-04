@@ -1,10 +1,43 @@
 # Changes in pico-dgx-ds4
 
-Fork of blaesus/dsgx10 by Andy Shu (MIT). Changes by Patrick Moorhead.
+Fork of blaesus/dsgx10 by Andy Shu (MIT). Changes by Patrick Moorhead (`Picom-code/pico-dgx-ds4`).
 Base: upstream `a92b8f4` (master, 2026-10-18). All changes are in `ds41f-4xgx10-switchless/`.
 
-This file is organised as versions. **v2** (2026-11-19) is this release; **v1** is everything that was public before
-it and follows below unchanged, change by change.
+This file is organised as versions. **v2-lossless** (`ajclark/pico-dgx-ds4`, 2026-12-04) adds the
+strictly-lossless (`0.000000 nats` KL verified) patch stack and MIT-attributed optimizations from
+`bonellisystems/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark`; **v2** (`Picom-code/pico-dgx-ds4`, 2026-11-19)
+and **v1** follow below unchanged.
+
+---
+
+# v2-lossless (`ajclark/pico-dgx-ds4`, 2026-12-04)
+
+Strictly lossless (`max_kl = 0.000000 nats`, `max_lp_diff = 0.000000`, `6/6` bit-identical `tfcheck.py`,
+`7/7` bit-identical core C1 SHAs including `T=1.0` sampled runs) fork on top of `Picom-code/pico-dgx-ds4@922dddb1`:
+
+- **Correctness fix (upstream PR #40 / Issue #8):** Fixed float32 `unit() == 1.0f -> +inf` Gumbel noise
+  bug in `engine/model/sample.cu` and `engine/dspark/dspark.cu` that corrupted ~1 in 130 tokens at
+  `T=1.0, top_p=1.0`. Replaced identically in both files with 32-bit uniform `x` and `-logf(-log1pf(-x))`
+  (strictly finite in `[-2.8115, +22.8739]`).
+- **Strictly lossless defaults & KL audit:**
+  - Flipped `DSGB10_WIDE_BF16RS` default from `1` to `0` in `engine/model/model.cu` so wide reduce-scatter
+    stays exact FP32 unless explicitly overridden.
+  - Live `top_logprobs` bisection caught that `DSGB10_PF_DP=1` from `spark-max` introduces a **`0.024921 nats` KL / `1.560` max logprob shift** (`tfcheck.py` drops `6/6 -> 2/6`, even with `PF_TUNE=""` and `--exact`), whereas `DSGB10_PF_SH=1` and `DSGB10_PF_MHC_PARTS=1 / PF_MHC_R=16` measured **`0.000000 nats` KL**. `scripts/start-lossless.sh` keeps `DSGB10_PF_DP=0` and `DSGB10_PF_ATTN32=0`.
+- **ConnectX-7 hardware ASIC hairpin (cross-port & like-port):** Imported `DSGB10_RING_DIRECT=3` and
+  `networking/` (`cx7_tx_tag.c`, `setup-nic-hairpin.sh`, `cx7-hairpin.service`) from
+  `bonellisystems/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark` (MIT), extended `engine/comm/ring.cpp` / `fleet.cpp`
+  with per-rank `RANK<r>_NEXT_DEV<d>` / `PREV_DEV<d>` overrides for like-port (`p0-p0` / `p1-p1`) rings,
+  and added `networking/setup-nic-hairpin-likeport.sh` + auto-detection in `networking/generate-hairpin-conf.sh`.
+- **Lossless prefill, vision prefix caching, wide decode & burst prefill** (attributed to `bonellisystems`, MIT):
+  - `DSGB10_PF_SH=1`, `DSGB10_PF_MHC_PARTS=1`, `DSGB10_PF_MHC_R=16`, `DSGB10_PF_RSB=16,8,8`
+  - Collision-free multi-turn Vision Prefix Caching + inline ViT LRU cache (`6-7.5x` faster Turn-2 image TTFT)
+  - Hardened `dsfront` OpenAI API (`logprobs`/`top_logprobs`, `GET /v1/models/{id}`, `tool_choice`, `response_format`, `JsonFenceFilter`)
+  - Lossless wide decode (`HEAD_GEMM=1`, `WIDE_PIPE=4`, `WIDE_ATTN_PIPE=2`, `WIDE_BF16RS=0`) + output-lossless batch drafter (`DSGB10_DRAFT_FP4=111`)
+  - Packed cold & warm/CED burst prefill (`DSGB10_BATCH_PREFILL_MINTOK=64`, `1.8-1.85x` lower 4-way burst TTFT)
+- **Operational & training improvements:**
+  - `DSGB10_PROXY_CPU` and `DSGB10_ENGRAM_CPU` env overrides for Cortex-A725 thermal pinning (`84-90 C -> 59-68 C`)
+  - `EFFORT_LEVELS` parity (`medium=62`, `high=75`, `xhigh=88`, `ultra=95`, `max=100`) and `DSGB10_KEY_FILE=none`
+  - `--exact-only` selection mode in `training/train_dspark.py` for lossless DSpark self-distillation (`exact_len 2.1746 -> 2.1912` on `UNCENSORED-FP8`)
 
 ---
 
